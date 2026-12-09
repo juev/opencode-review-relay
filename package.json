@@ -1,0 +1,36 @@
+{
+  "name": "opencode-review-relay",
+  "version": "0.1.0",
+  "description": "Plan-first review relay for OpenCode: a read-only planner, a deciding orchestrator, scoped workers, bounded fixes and an independent reviewer gate.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md",
+    "opencode.jsonc.example"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "review",
+    "relay",
+    "orchestration"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://git.evsyukov.org/juev/opencode-review-relay.git"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.5.1"
+  }
+}

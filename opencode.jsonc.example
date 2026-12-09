@@ -1,0 +1,30 @@
+{
+  // Copy the relevant parts into your opencode.jsonc.
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      // Absolute path to a checkout after npm ci.
+      "package": "/absolute/path/to/opencode-review-relay",
+      "options": {
+        "roles": {
+          "planner": { "provider": "astra", "model": "astra-reasoner" },
+          "orchestrator": { "provider": "sol", "model": "sol-1" },
+          "worker": { "provider": "flash", "model": "flash-2" },
+          // Optional. Defaults to the worker's model. Fixes still run in a
+          // separate fresh session with only the selected blockers.
+          "fixer": { "provider": "flash", "model": "flash-2-fix" },
+          "reviewer": { "provider": "sol", "model": "sol-1" }
+        },
+        "checks": [
+          { "name": "unit", "command": "npm test" },
+          { "name": "typecheck", "command": "npm run typecheck", "timeoutMs": 600000 }
+        ],
+        "maxFixRounds": 3,
+        "maxDiffBytes": 120000,
+        "maxSteps": 12,
+        "sessionTimeoutMs": 1800000,
+        "keepSessions": true
+      }
+    }
+  ]
+}
