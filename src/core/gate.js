@@ -1,4 +1,5 @@
 /** Approval gate. The only place that can produce `approved`. */
+import { ADVISORY_SEVERITIES } from "./review.js"
 
 /**
  * @param {{
@@ -6,7 +7,7 @@
  *   candidateTree: string,
  *   steps: Array<{ id: string, status: string }>,
  *   checks: Array<{ name: string, ok: boolean }>,
- *   review: { verdict: string, findings: Array<unknown> } | null,
+ *   review: import("./review.js").Review | null,
  *   diffTruncated: boolean,
  *   fixExhausted?: boolean,
  * }} input
@@ -41,8 +42,11 @@ export function evaluateGate(input) {
     }
   }
 
-  if (!input.review || input.review.verdict !== "approve" || input.review.findings.length > 0) {
-    blockers.push({ code: "review_not_approved", message: "the reviewer did not approve a clean candidate" })
+  // A verdict of `approve` may carry advisory (minor/nit) findings. Any
+  // `blocking` finding, or any non-approve verdict, blocks approval.
+  if (input.review?.verdict !== "approve" || !Array.isArray(input.review.findings) ||
+      input.review.findings.some((finding) => !ADVISORY_SEVERITIES.includes(finding?.severity))) {
+    blockers.push({ code: "review_not_approved", message: "the reviewer did not approve a candidate free of blocking findings" })
   }
 
   if (input.fixExhausted) {

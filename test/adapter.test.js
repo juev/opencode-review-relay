@@ -21,6 +21,14 @@ const planText = JSON.stringify({
   steps: [{ id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] }],
 })
 
+const stepBrief = {
+  action: "proceed",
+  objective: "Do the step",
+  approach: ["edit the file"],
+  guardrails: ["do not touch other files"],
+  verification: ["run the test"],
+}
+
 function fakeCtx(replyFor = () => "ok") {
   const created = []
   const prompts = []
@@ -72,7 +80,7 @@ function fakeCtx(replyFor = () => "ok") {
       generate: {
         async text(input) {
           generated.push(input)
-          return { text: '{"action":"run-step","stepId":"S1"}' }
+          return { text: JSON.stringify(stepBrief) }
         },
       },
     },
@@ -86,10 +94,31 @@ test("each role uses its configured provider and model", async () => {
   const host = createOpencodeHost({ ctx: fake.ctx, config, parentSessionID: "parent", repoRoot: os.tmpdir() })
 
   await host.plan({ task: "add a flag" })
-  await host.work({ kind: "step", step: { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] }, plan: { task: "t", steps: [] } })
-  await host.work({ kind: "fix", step: { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] }, plan: { task: "t", steps: [] }, findings: [], checks: [] })
+  await host.work({
+    kind: "step",
+    step: { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] },
+    plan: { task: "t", steps: [] },
+    brief: stepBrief,
+    candidateTree: "tree-id",
+  })
+  await host.work({
+    kind: "fix",
+    step: { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] },
+    plan: { task: "t", steps: [] },
+    findings: [],
+    brief: stepBrief,
+    candidateTree: "tree-id",
+  })
   await host.review({ plan: { task: "t", steps: [] }, steps: [], diff: "diff", truncated: false, files: [] })
-  await host.decide({ phase: "step", plan: { task: "t", steps: [] }, receipts: [], allowedSteps: ["S1"] })
+  await host.brief({
+    phase: "step",
+    plan: { task: "t", steps: [] },
+    step: { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] },
+    index: 1,
+    total: 1,
+    receipts: [],
+    candidateTree: "tree-id",
+  })
 
   assert.deepEqual(fake.created[0].model, { providerID: "astra", id: "astra-reasoner" })
   assert.deepEqual(fake.created[1].model, { providerID: "flash", id: "flash-2" })
@@ -105,6 +134,9 @@ test("each role uses its configured provider and model", async () => {
   // The orchestrator never gets a session: one stateless generation call only.
   assert.equal(fake.generated.length, 1)
   assert.deepEqual(fake.generated[0].model, { providerID: "sol", id: "sol-1" })
+  assert.match(fake.generated[0].prompt, /structured implementation brief/)
+  assert.match(fake.generated[0].prompt, /Current working tree ID \(exact\): tree-id/)
+  assert.doesNotMatch(fake.generated[0].prompt, /diff --git|RAW_TEST_COMMAND_OUTPUT/)
   assert.equal(fake.created.length, 4)
   for (const session of fake.created) {
     assert.equal(session.parentID, undefined)
@@ -119,6 +151,38 @@ test("read-only permissions deny everything then allow the three reading tools",
     { action: "glob", resource: "*", effect: "allow" },
     { action: "grep", resource: "*", effect: "allow" },
   ])
+})
+
+test("worker and fixer prompts carry the trusted contract, exact tree and brief", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({
+    ctx: fake.ctx,
+    config: parseConfig(options),
+    parentSessionID: "parent",
+    repoRoot: os.tmpdir(),
+  })
+  const step = { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] }
+
+  await host.work({ kind: "step", step, plan: { task: "t", steps: [step] }, brief: stepBrief, candidateTree: "tree-id" })
+  const worker = fake.prompts[0].text
+  assert.match(worker, /Approved step contract/)
+  assert.match(worker, /Scope: src\/x\.js/)
+  assert.match(worker, /Acceptance criteria:\n- works/)
+  assert.match(worker, /Current working tree ID \(exact\): tree-id/)
+  assert.match(worker, /Objective: Do the step/)
+
+  await host.work({
+    kind: "fix",
+    step,
+    plan: { task: "t", steps: [step] },
+    brief: stepBrief,
+    candidateTree: "tree-id",
+    findings: [{ id: "C1", kind: "check", summary: 'configured check "unit" failed', tail: "SCOPED_CHECK_TAIL" }],
+  })
+  const fixer = fake.prompts[1].text
+  assert.match(fixer, /Approved step contract/)
+  assert.match(fixer, /Current working tree ID \(exact\): tree-id/)
+  assert.match(fixer, /check output tail:\n {4}SCOPED_CHECK_TAIL/)
 })
 
 test("sessions are kept by default and removed when configured", async () => {

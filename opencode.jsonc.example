@@ -8,6 +8,7 @@
       "options": {
         "roles": {
           "planner": { "provider": "astra", "model": "astra-reasoner" },
+          // Tool-free model that writes structured guidance briefs.
           "orchestrator": { "provider": "sol", "model": "sol-1" },
           "worker": { "provider": "flash", "model": "flash-2" },
           // Optional. Defaults to the worker's model. Fixes still run in a

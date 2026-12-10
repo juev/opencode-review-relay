@@ -46,7 +46,7 @@ const options = {
   checks: [{ name: "marker", command: "grep -q v2 app.txt" }],
 }
 
-function makeCtx(root, { onWorker } = {}) {
+function makeCtx(root, { onWorker, reviewText } = {}) {
   const storage = new Map()
   const synthetics = []
   const commands = []
@@ -81,7 +81,7 @@ function makeCtx(root, { onWorker } = {}) {
         } else if (role === "reviewer") {
           assert.match(input.text, /\+v2/, "reviewer must receive the real cumulative diff")
           assert.doesNotMatch(input.text, /changed app\.txt/, "reviewer must not receive transcripts")
-          session.text = JSON.stringify({ verdict: "approve", findings: [] })
+          session.text = reviewText ?? JSON.stringify({ verdict: "approve", findings: [] })
         } else {
           session.text = "ok"
         }
@@ -110,8 +110,17 @@ function makeCtx(root, { onWorker } = {}) {
     experimental: {
       generate: {
         async text(input) {
-          assert.match(input.prompt, /Pending step IDs/)
-          return { text: JSON.stringify({ action: "run-step", stepId: "S1" }) }
+          assert.match(input.prompt, /structured implementation brief/i)
+          assert.match(input.prompt, /Approved plan step/)
+          return {
+            text: JSON.stringify({
+              action: "proceed",
+              objective: "Bump the marker",
+              approach: ["write v2"],
+              guardrails: ["keep the file name"],
+              verification: ["grep v2"],
+            }),
+          }
         },
       },
     },
@@ -156,6 +165,33 @@ test("plan → approve → run reaches an approval without committing", async (t
   assert.equal(planner.permissions[0].effect, "deny")
   assert.equal(reviewer.permissions[0].effect, "deny")
   assert.equal(worker.permissions, undefined)
+})
+
+test("advisory findings are preserved in the final receipt", async (t) => {
+  const root = await makeRepo(t)
+  const fake = makeCtx(root, {
+    onWorker: async () => {
+      await writeFile(path.join(root, "app.txt"), "v2\n")
+    },
+    reviewText: JSON.stringify({
+      verdict: "approve",
+      findings: [{ severity: "minor", summary: "optional test would help", file: "app.txt" }],
+    }),
+  })
+  await definition.setup(fake.ctx)
+
+  await fake.commands[0].execute({ sessionID: "parent", prompt: { text: "/relay-plan bump the marker" } })
+  const id = [...fake.storage.values()][0].planHash.slice(0, 12)
+  await fake.commands[1].execute({ sessionID: "parent", prompt: { text: `/relay-run ${id}` } })
+
+  const approved = fake.synthetics.find((text) => /relay: approved/.test(text))
+  assert.ok(approved, fake.synthetics.join("\n---\n"))
+  assert.match(approved, /no blocking findings/)
+  assert.match(approved, /candidate tree [a-f0-9]{12}/)
+  const advisory = fake.synthetics.find((text) => /Advisory findings/.test(text))
+  assert.match(advisory, /\[F1\] minor \(app\.txt\): optional test would help/)
+  assert.ok(advisory.includes(approved.match(/candidate tree ([a-f0-9]{12})/)[1]))
+  assert.equal(await readFile(path.join(root, "app.txt"), "utf8"), "v2\n")
 })
 
 test("a dirty starting tree cannot be planned", async (t) => {

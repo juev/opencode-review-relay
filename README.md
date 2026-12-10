@@ -1,9 +1,10 @@
 # opencode-review-relay
 
 A plan-first review relay for [OpenCode](https://opencode.ai) 2.x. You get a
-read-only planner, an orchestrator that only chooses IDs, small scoped worker
-steps, bounded fixes, and an independent reviewer that judges the real
-cumulative Git diff. Nothing is approved unless the plugin's own gate passes.
+read-only planner, deterministic step dispatch, a tool-free orchestrator that
+writes small guidance briefs, scoped worker steps, bounded fixes, and an
+independent reviewer that judges the real cumulative Git diff. Nothing is
+approved unless the plugin's own gate passes.
 
 ```
 /relay-plan add a --json flag to the CLI
@@ -21,18 +22,23 @@ shell for checks.
   ruleset that denies every action except `read`, `glob` and `grep`.
 - The candidate is bound to Git tree SHAs, not to model claims. A run starts
   only when the working tree is clean and identical to the recorded baseline.
-- Steps run **sequentially** in one working tree. Each step gets a fresh worker
-  session; each fix gets a fresh fixer session; each review round gets a fresh
-  reviewer session.
+- Steps run **sequentially** in one working tree, in plan order chosen by the
+  plugin. Each step gets a fresh worker session; each repair gets a fresh fixer
+  session; each review round gets a fresh reviewer session.
+- The orchestrator model has no tools, no shell and no review tools. It authors
+  a bounded structured brief for each worker and fixer. The plugin supplies the
+  approved scope and acceptance criteria unchanged, and the brief cannot alter
+  them.
 - The reviewer receives the full cumulative `git diff` from the baseline and
   the acceptance criteria — never a worker transcript.
-- The orchestrator has no shell, no edit and no review tools. It sees only the
-  plan and short plugin-verified receipts, and may return only `run-step`,
-  `fix` or `stop` with IDs that the plugin gave it.
+- `blocking` review findings trigger a fix. `minor` and `nit` findings are
+  advisory: they are kept in the final report for the exact accepted candidate
+  but do not block. Failed mandatory checks, a truncated diff and stale trees
+  still block.
 - `approved` is emitted only when **all** of these hold: every plan step is
-  done, every operator-configured check passes, the reviewer approved, the
-  reviewer reported zero findings, the diff was not truncated, and the
-  candidate tree differs from the baseline.
+  done, every operator-configured check passes, the reviewer approved without a
+  blocking finding, the diff was not truncated, and the candidate tree differs
+  from the baseline.
 - The relay never commits, pushes, resets, checks out, cleans or stashes. It
   never writes your real Git index. It never discards changes.
 
@@ -73,9 +79,9 @@ pairs you configure; it has no built-in models. `fixer` is optional — see
 | Role | Purpose | Tools | Fresh session |
 | --- | --- | --- | --- |
 | planner | explore the repo and draft the step plan | read/glob/grep only | per `/relay-plan` |
-| orchestrator | choose the next pending step or the next blocker set | none (stateless `generate.text`) | no session |
+| orchestrator | author a bounded guidance brief for each worker/fixer | none (stateless `generate.text`) | no session |
 | worker | implement one scoped step | agent defaults | per step |
-| fixer | resolve the selected review/check blockers | agent defaults | per fix |
+| fixer | resolve the selected blocking findings | agent defaults | per fix |
 | reviewer | judge the cumulative diff against acceptance | read/glob/grep only | per review round |
 
 Independence here means a **separate role and a fresh session with no shared
@@ -91,17 +97,23 @@ The planner and reviewer do not have to differ from the orchestrator either.
 2. `/relay-run <plan-hash>` in the same session re-checks the directory, the exact plan
    bytes and hash, the baseline commit and a clean working tree. Only then does
    it consume the pending plan (single use) and start.
-3. For each step, the orchestrator picks the next pending ID. A fresh worker
-   implements that step only. The plugin fingerprints the tree; no change is a
-   failure.
+3. For each step, the plugin picks the first pending step in plan order. The
+   tool-free orchestrator writes a bounded brief (objective, approach,
+   guardrails, verification) while the plugin supplies the approved scope and
+   acceptance criteria unchanged. A fresh worker implements that step only. The
+   plugin fingerprints the tree; no change is a failure.
 4. Configured checks run. A fresh reviewer reads the cumulative diff and the
    acceptance criteria for the steps reached so far. The last review covers
    the entire approved plan and all configured checks must pass at that point.
-5. If there are findings or failing checks, the orchestrator selects from the
-   open blocker IDs, a fresh fixer resolves only those, and a fresh reviewer
-   reviews again. The total number of fixes is capped by `maxFixRounds`.
+5. If there are blocking findings or failing checks, the orchestrator may select
+   a bounded subset of the open blocker IDs and write a repair brief. A fresh
+   fixer resolves only those blockers, and a fresh reviewer reviews again. The
+   total number of fixes is capped by `maxFixRounds`. Advisory (`minor`/`nit`)
+   findings do not trigger a fix.
 6. The gate runs only on the current candidate. A stale tree, failed check,
-   truncated diff, inconsistent review or any open finding blocks approval.
+   truncated diff, inconsistent review or any blocking finding blocks approval.
+   Advisory findings on the final candidate are recorded and shown in the final
+   report.
 
 Anything ambiguous, malformed or non-progressing fails the run with a stable
 code instead of approving.
@@ -152,9 +164,15 @@ There is **no sandbox**. This is a review workflow, not a security boundary.
 - The planner and reviewer are narrowed with a deny-all ruleset that then allows
   `read`, `glob` and `grep`. This relies on OpenCode permission enforcement and
   on those tools being read-only; it is not an OS sandbox.
-- The orchestrator never gets tools or a session, only `generate.text`.
+- The orchestrator never gets tools or a session, only `generate.text`. Its
+  brief is guidance: the plugin still supplies the approved scope, acceptance
+  criteria and exact tree ID to the worker, and the worker cannot change them.
+  The brief author receives verified blocker IDs/summaries but no raw check logs,
+  diff text or transcripts. A brief that tries to set protected fields or the
+  gate fails closed.
 - Checks are arbitrary operator-configured shell commands. Treat them as trusted
-  code; they run with your environment.
+  code; they run with your environment. Use lightweight local checks only and
+  run heavy verification in CI.
 - Git clean/smudge filters and `textconv` drivers can execute programs. The relay
   disables `textconv` and external diffs for its own diff, but `git add` still
   honours repository attributes. Only run this in repositories you trust.
@@ -174,14 +192,36 @@ There is **no sandbox**. This is a review workflow, not a security boundary.
 `roles.fixer` is optional. When omitted it uses the worker's provider/model, but
 still runs in its own fresh fixer session with only the selected blockers in
 context. Fixes are bounded by `maxFixRounds` (total per run) and scoped to the
-blocker IDs the orchestrator selected.
+blocker IDs the orchestrator selected in its repair brief. The fixer receives
+the authoritative blocker evidence, including a scoped tail for a failing check,
+while the orchestrator receives only blocker IDs and summaries.
+
+## Review severity
+
+The reviewer is told to reserve `blocking` for a defect, regression, missed
+acceptance criterion, data-loss or corruption risk, security problem,
+compatibility break, or other real correctness risk. `minor` and `nit` are
+advisory. To fail closed, a missing severity defaults to `blocking`,
+`approve` with a blocking finding is malformed, and `changes_requested`
+without at least one blocking finding is malformed.
+
+## Guidance briefs
+
+The tool-free orchestrator returns a bounded JSON brief: `objective`,
+`approach`, `guardrails` and `verification`, plus an optional `findingIds`
+subset during a repair. Unknown fields are rejected, so the model cannot supply
+its own `scope`, `acceptance`, `verdict` or gate bypass. The plugin always
+passes the approved scope/acceptance and the exact current tree ID separately,
+and the worker treats the brief as guidance rather than an enforcement or
+completion signal. A brief may instead return `{"action":"stop","reason":"…"}`
+when a human decision is genuinely required.
 
 ## Configuration
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `roles.planner` | required | `{ provider, model }` for the read-only planner |
-| `roles.orchestrator` | required | model for stateless decisions |
+| `roles.orchestrator` | required | tool-free model that writes structured briefs and may stop |
 | `roles.worker` | required | model for step workers |
 | `roles.reviewer` | required | model for reviewers (separate session, model may match the worker) |
 | `roles.fixer` | worker model | optional fixer model; separate session, defaults to `roles.worker` |
@@ -204,11 +244,11 @@ operator check would be a rubber stamp.
 | `git_missing` / `git_failed` / `git_output_too_large` | Git could not be run or failed |
 | `no_baseline_commit` | the repository has no `HEAD` commit |
 | `malformed_plan` | planner output is not a valid step plan |
+| `malformed_brief` | orchestrator brief is malformed, out of bounds, or changes a protected field |
 | `dirty_repo` / `baseline_changed` / `plan_binding_failed` | the start preconditions no longer hold (reported as text) |
 | `stale_baseline` | the tree changed between approval and run start |
 | `stale_tree` | the tree changed outside a worker/fixer dispatch (or during checks/review) |
 | `no_progress` | a worker or fixer produced no tree change |
-| `malformed_decision` | orchestrator output is not a legal ID-bound decision |
 | `malformed_review` | reviewer output is malformed or self-contradictory |
 | `fix_exhausted` | the fix budget ran out |
 | `gate_blocked` | final gate rejected the candidate |
@@ -237,14 +277,14 @@ temporary Git repositories and a simulated full loop. One test imports the real
 accepted; the rest run without dependencies.
 The integration test starts the actual OpenCode server with a temporary Git
 repository and local scripted model endpoints. It checks exact role routing,
-fresh sessions, invalid plan approval, context isolation, a review/fix/re-review
-cycle, and rejection when a mandatory check fails despite reviewer approval.
-It does not call live model providers.
+fresh sessions, invalid plan approval, context isolation, an advisory success,
+a blocking review/fix/re-review cycle, and rejection when a mandatory check
+fails despite reviewer approval. It does not call live model providers.
 
 Layout:
 
-- `src/core/` — host-neutral logic: plan and decision protocols, gate, relay
-  state machine, Git fingerprinting, checks, prompts.
+- `src/core/` — host-neutral logic: plan, brief and review protocols, gate,
+  relay state machine, Git fingerprinting, checks, prompts.
 - `src/adapter/opencode.js` — the single OpenCode V2 adapter.
 - `src/plugin.js` — commands and approval binding; `src/index.js` — `Plugin.define`.
 

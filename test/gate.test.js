@@ -41,8 +41,26 @@ test("missing checks cannot approve", () => {
   assert.equal(result.blockers[0].code, "checks_missing")
 })
 
-test("a reviewer approval carrying findings cannot approve", () => {
-  const result = evaluateGate({ ...good, review: { verdict: "approve", findings: [{ id: "F1" }] } })
-  assert.equal(result.approved, false)
-  assert.ok(result.blockers.some((blocker) => blocker.code === "review_not_approved"))
+test("advisory findings do not block, blocking findings do", () => {
+  const advisory = evaluateGate({
+    ...good,
+    review: {
+      verdict: "approve",
+      findings: [{ id: "F1", severity: "minor", summary: "optional polish" }],
+    },
+  })
+  assert.deepEqual(advisory, { approved: true, blockers: [] })
+
+  const blocking = evaluateGate({
+    ...good,
+    review: { verdict: "approve", findings: [{ id: "F1", severity: "blocking", summary: "broken" }] },
+  })
+  assert.equal(blocking.approved, false)
+  assert.ok(blocking.blockers.some((blocker) => blocker.code === "review_not_approved"))
+})
+
+test("missing findings or an unknown severity cannot approve", () => {
+  for (const findings of [undefined, [{ severity: "unknown" }]]) {
+    assert.equal(evaluateGate({ ...good, review: { verdict: "approve", findings } }).approved, false)
+  }
 })

@@ -1,9 +1,18 @@
-/** Reviewer result protocol: an approval is only meaningful without findings. */
+/**
+ * Reviewer result protocol.
+ *
+ * Only a `blocking` finding holds a candidate. `minor` and `nit` findings are
+ * advisory: they are preserved in the final report but do not trigger a fix and
+ * do not block approval. Contradictory reviews fail closed:
+ * - `approve` may carry advisories but never a blocking finding;
+ * - `changes_requested` must carry at least one blocking finding.
+ */
 
 import { extractJson } from "./json.js"
 
 export const VERDICTS = ["approve", "changes_requested"]
 export const SEVERITIES = ["blocking", "minor", "nit"]
+export const ADVISORY_SEVERITIES = ["minor", "nit"]
 export const MAX_FINDINGS = 20
 
 /**
@@ -50,6 +59,8 @@ export function validateReview(raw) {
       throw new TypeError(`finding ${index + 1} needs a summary`)
     }
     if (finding.summary.length > 2000) throw new TypeError(`finding ${index + 1} summary is too long`)
+    // Missing severity stays conservative: a finding must be explicitly marked
+    // advisory to avoid holding the candidate.
     const severity = finding.severity === undefined ? "blocking" : finding.severity
     if (typeof severity !== "string" || !SEVERITIES.includes(severity)) {
       throw new TypeError(`finding ${index + 1} has an unknown severity`)
@@ -60,11 +71,30 @@ export function validateReview(raw) {
     return { id: `F${index + 1}`, severity, summary: finding.summary.trim(), file, instruction }
   })
 
-  if (value.verdict === "approve" && findings.length > 0) {
-    throw new TypeError("reviewer approved while reporting findings")
+  const blocking = findings.filter((finding) => finding.severity === "blocking")
+  if (value.verdict === "approve" && blocking.length > 0) {
+    throw new TypeError("reviewer approved with a blocking finding")
   }
-  if (value.verdict === "changes_requested" && findings.length === 0) {
-    throw new TypeError("reviewer requested changes without findings")
+  if (value.verdict === "changes_requested" && blocking.length === 0) {
+    throw new TypeError("reviewer requested changes without a blocking finding")
   }
   return { verdict: value.verdict, findings }
+}
+
+/**
+ * @param {Review | null | undefined} review
+ * @returns {Finding[]}
+ */
+export function blockingFindings(review) {
+  if (!review) return []
+  return review.findings.filter((finding) => finding.severity === "blocking")
+}
+
+/**
+ * @param {Review | null | undefined} review
+ * @returns {Finding[]}
+ */
+export function advisoryFindings(review) {
+  if (!review) return []
+  return review.findings.filter((finding) => finding.severity !== "blocking")
 }

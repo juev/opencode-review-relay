@@ -6,9 +6,9 @@
 import { runChecks } from "../core/checks.js"
 import { diffTrees, worktreeTree } from "../core/git.js"
 import {
+  briefFixPrompt,
+  briefStepPrompt,
   fixerPrompt,
-  orchestratorFixPrompt,
-  orchestratorStepPrompt,
   plannerPrompt,
   reviewerPrompt,
   workerPrompt,
@@ -164,18 +164,22 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
     },
 
     /** @param {object} input */
-    async decide(input) {
+    async brief(input) {
       const prompt =
         input.phase === "step"
-          ? orchestratorStepPrompt({
+          ? briefStepPrompt({
               task: input.plan.task,
-              steps: input.plan.steps,
+              step: input.step,
+              index: input.index,
+              total: input.total,
               receipts: input.receipts,
-              allowedSteps: input.allowedSteps,
+              candidateTree: input.candidateTree,
             })
-          : orchestratorFixPrompt({
+          : briefFixPrompt({
               task: input.plan.task,
+              step: input.step,
               receipts: input.receipts,
+              candidateTree: input.candidateTree,
               blockers: input.blockers,
               allowedFindings: input.allowedFindings,
             })
@@ -187,14 +191,14 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
     },
 
     /** @param {object} input */
-    async work({ kind, step, plan, findings, checks }) {
+    async work({ kind, step, plan, findings, brief, candidateTree }) {
       if (kind === "fix") {
         if (!config.fixer) throw new RelayError("fixer_not_configured", "no fixer role is configured")
         return await runSession({
           role: "fixer",
           title: `relay · ${step?.id ?? "final"} fix`,
           readOnly: false,
-          prompt: fixerPrompt({ task: plan.task, step, findings, checks }),
+          prompt: fixerPrompt({ task: plan.task, step, findings, candidateTree, brief }),
           metadata: { phase: "fix", step: step?.id ?? null },
         })
       }
@@ -207,6 +211,8 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
           step,
           index: plan.steps.findIndex((item) => item.id === step.id) + 1,
           total: plan.steps.length,
+          candidateTree,
+          brief,
         }),
         metadata: { phase: "work", step: step.id },
       })
