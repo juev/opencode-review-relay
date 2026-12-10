@@ -76,6 +76,9 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
       // A native parentID forwards the whole final answer and wakes the parent.
       title,
       model: modelFor(role),
+      // Role sessions must run in the actual checkout (or stage worktree), not
+      // in the parent's metadata only. This anchors review scope and tools.
+      location: { directory: repoRoot },
       ...(readOnly ? { permissions: READ_ONLY_PERMISSIONS } : {}),
       metadata: { relay: { role, parentSessionID, round: sessionRound, ...metadata } },
     })
