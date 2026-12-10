@@ -9,8 +9,7 @@
   "model": "astra/astra-reasoner",
   "plugins": [
     {
-      // Absolute path to a checkout after npm ci.
-      "package": "/absolute/path/to/opencode-review-relay",
+      "package": "opencode-review-relay",
       "options": {
         "roles": {
           // Tool-free model that writes structured guidance briefs.
@@ -22,8 +21,7 @@
           "reviewer": { "provider": "sol", "model": "sol-1" }
         },
         "checks": [
-          { "name": "unit", "command": "npm test" },
-          { "name": "typecheck", "command": "npm run typecheck", "timeoutMs": 600000 }
+          { "name": "unit", "command": "npm ci && npm test", "timeoutMs": 600000 }
         ],
         "maxFixRounds": 3,
         "maxDiffBytes": 120000,

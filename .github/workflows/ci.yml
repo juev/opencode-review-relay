@@ -1,0 +1,40 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          XDG_CONFIG_HOME: ${{ runner.temp }}/relay-test-config
+      - name: Install and import the tarball
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install --prefix "$RUNNER_TEMP/package-test" "$RUNNER_TEMP"/opencode-review-relay-*.tgz
+          cd "$RUNNER_TEMP/package-test"
+          node --input-type=module -e 'import relay from "opencode-review-relay"; if (relay.id !== "review-relay") process.exit(1)'
+      - name: Run the OpenCode integration test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          OPENCODE_RUNTIME: ${{ runner.temp }}/opencode-runtime
+        run: |
+          npm install --prefix "$OPENCODE_RUNTIME" @opencode/cli@2.5.1 @opencode/client@2.5.1
+          python3 integration/verify-oc.py
