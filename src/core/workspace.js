@@ -84,13 +84,13 @@ for file in sys.argv[1:]:
         print('unknown')
 `
 
-async function assertPlainMetadata(paths) {
+async function assertPlainMetadata(paths, { scratch = false } = {}) {
   // Bounded argv and output; one process per batch rather than per path.
   for (let start = 0; start < paths.length; start += 64) {
     const batch = paths.slice(start, start + 64)
     let result
     try {
-      const probe = DARWIN ? [DARWIN_HELPER] : ["-c", METADATA_PROBE]
+      const probe = DARWIN ? [DARWIN_HELPER, ...(scratch ? ["--scratch"] : [])] : ["-c", METADATA_PROBE]
       result = await runFile("python3", ["-I", "-S", ...probe, ...batch], {
         cwd: "/", timeout: 10_000, maxBuffer: 16_384,
       })
@@ -935,7 +935,7 @@ export async function openWorkspace(directory, options = {}) {
   let baseEntries
   try {
     // mkdtemp's 0700 alone does not prove an APFS directory has no inherited ACL.
-    if (DARWIN) await assertPlainMetadata([scratch])
+    if (DARWIN) await assertPlainMetadata([scratch], { scratch: true })
     await fs.mkdir(store.tmpDir)
     await gitOk(["init", "--quiet", "--bare", `--object-format=${store.objectFormat}`, store.gitDir])
     for (const [key, value] of [["core.autocrlf", "false"], ["core.fileMode", "true"], ["core.symlinks", "true"],

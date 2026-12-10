@@ -17,6 +17,7 @@ MNT_UNSUPPORTED = 0x00000001 | 0x00000020 | 0x00200000 | 0x01000000 | 0x40000000
 #                 RDONLY      UNION        IGNORE_OWNERSHIP  NOUSERXATTR SNAPSHOT
 UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP}
 ORDINARY = {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}
+PROVENANCE_XATTR = b"com.apple.provenance\0"
 
 
 class Darwin:
@@ -69,7 +70,7 @@ class Darwin:
             return None
         return tuple(info.fsid)
 
-    def access(self, fd, info):
+    def access(self, fd, info, scratch=False):
         if info.st_flags or info.st_mode & 0o7000:
             return "special"
         if self.mount(fd) is None:
@@ -101,7 +102,17 @@ class Darwin:
         size = self.listxattr(fd, None, 0, XATTR_SHOWCOMPRESSION)
         if size < 0:
             return "special" if c.get_errno() in UNSUPPORTED else "unknown"
-        return "special" if size else "plain"
+        if size == 0:
+            return "plain"
+        # macOS can tag a newly created scratch directory. The source probe
+        # stays strict because Git can replace existing inodes during apply.
+        if scratch and stat.S_ISDIR(info.st_mode) and size == len(PROVENANCE_XATTR):
+            names = c.create_string_buffer(size)
+            if self.listxattr(fd, names, size, XATTR_SHOWCOMPRESSION) != size:
+                return "unknown"
+            if names.raw == PROVENANCE_XATTR:
+                return "plain"
+        return "special"
 
 
 def components(path):
@@ -143,12 +154,12 @@ def open_leaf(parent, leaf, kind):
         os.close(fd)
 
 
-def probe(abi, path):
+def probe(abi, path, scratch=False):
     try:
         parts = components(path)
         with directory(parts[:-1]) as parent:
             if not parts:
-                return abi.access(parent, os.fstat(parent))
+                return abi.access(parent, os.fstat(parent), scratch)
             leaf = parts[-1]
             before = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             kind = stat.S_IFMT(before.st_mode)
@@ -158,7 +169,7 @@ def probe(abi, path):
                 info = os.fstat(fd)
                 if identity(before) != identity(info) or stat.S_IFMT(info.st_mode) != kind:
                     return "unknown"
-                result = abi.access(fd, info)
+                result = abi.access(fd, info, scratch)
                 if result == "plain":
                     after = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                     if identity(after) != identity(info) or after.st_ctime_ns != info.st_ctime_ns:
@@ -179,8 +190,9 @@ def load_abi():
 
 def main(args):
     abi = load_abi()
-    for path in args:
-        print(probe(abi, path) if abi is not None else "unknown")
+    scratch = args[:1] == ["--scratch"]
+    for path in args[1:] if scratch else args:
+        print(probe(abi, path, scratch) if abi is not None else "unknown")
 
 
 if __name__ == "__main__":

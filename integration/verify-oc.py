@@ -150,7 +150,7 @@ def scenario(mode='advisory'):
             assert status() == (' M fixture.txt\n' if mode == 'stale' else status_before)
         else:
             head = run('git','rev-parse','HEAD').stdout.strip()
-            assert head != head_before and run('git','rev-parse',branch).stdout.strip() == head
+            assert head != head_before and run('git','rev-parse',branch).stdout.strip() == head, data['statuses']
             assert run('git','rev-list','--parents','-1','HEAD').stdout.split() == [head, head_before]
             assert status() == ''
             changes = {'fixture.txt':'correct\n'}

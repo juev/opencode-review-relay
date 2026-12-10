@@ -43,7 +43,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 `, script, "/", "/absolute path"), "unknown\nunknown\n")
 })
 
-test("Darwin checks the ACL result even when successful fstatx leaves errno set", () => {
+test("Darwin permits only the system provenance tag on scratch directories", () => {
   expectOutput(python("-c", `
 import ctypes as c, errno, os, runpy, stat, sys, types
 helper = runpy.run_path(sys.argv[1])
@@ -64,11 +64,23 @@ abi.c, abi.Stat = c, Stat
 abi.mount = lambda fd: (1,)
 abi.sec_init, abi.sec_free = lambda: 1, lambda sec: None
 abi.fstatx, abi.sec_query = fstatx, query
-abi.listxattr = lambda *args: 0
+def listxattr(fd, buf, size, options):
+    if buf is not None:
+        buf.raw = names
+    return len(names)
+abi.listxattr = listxattr
 os.fpathconf = lambda *args: 1
-for leftover, acl, expected in ((errno.EINVAL, 0, 'plain'), (errno.EINVAL, 1, 'special'),
-                                (errno.ENOMEM, 0, 'unknown')):
-    assert abi.access(7, info) == expected, (leftover, acl, expected)
+provenance = b'com.apple.provenance\\0'
+for names, scratch, leftover, acl, expected in (
+    (b'', False, errno.EINVAL, 0, 'plain'),
+    (provenance, False, 0, 0, 'special'),
+    (provenance, True, 0, 0, 'plain'),
+    (provenance + b'user.attribute\\0', True, 0, 0, 'special'),
+    (b'user.different.xattr\\0', True, 0, 0, 'special'),
+    (provenance, True, 0, 1, 'special'),
+    (provenance, True, errno.ENOMEM, 0, 'unknown'),
+):
+    assert abi.access(7, info, scratch) == expected, (names, scratch, leftover, acl, expected)
 `, script), "")
 })
 
@@ -85,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
     link = root / 'link'
     link.symlink_to(real, target_is_directory=True)
     class ABI:
-        def access(self, fd, info):
+        def access(self, fd, info, scratch):
             assert os.fstat(fd) == info == file.stat()
             return 'plain'
     assert helper['probe'](ABI(), str(file)) == 'plain'
