@@ -5,7 +5,7 @@ import { parseConfig } from "../src/config.js"
 
 const base = {
   roles: {
-    planner: { provider: "astra", model: "astra-reasoner" },
+
     orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },
     reviewer: { provider: "sol", model: "sol-1" },
@@ -15,11 +15,12 @@ const base = {
 
 test("minimal valid options get documented defaults", () => {
   const config = parseConfig(base)
-  assert.deepEqual(config.planner, { provider: "astra", model: "astra-reasoner" })
+  assert.equal(config.planner, undefined)
   assert.deepEqual(config.fixer, { provider: "flash", model: "flash-2" })
   assert.equal(config.maxFixRounds, 3)
   assert.equal(config.maxDiffBytes, 120_000)
   assert.equal(config.maxSteps, 12)
+  assert.equal(config.maxParallel, 2)
   assert.equal(config.sessionTimeoutMs, 1_800_000)
   assert.equal(config.keepSessions, true)
   assert.deepEqual(config.checks, [{ name: "unit", command: "npm test" }])
@@ -43,10 +44,11 @@ test("roles may share a model; the fixer defaults to the worker", () => {
 
 test("invalid options fail closed", () => {
   assert.throws(() => parseConfig(undefined), /must be an object/)
-  assert.throws(() => parseConfig({ ...base, roles: { ...base.roles, planner: undefined } }), /planner is required/)
+  assert.throws(() => parseConfig({ ...base, roles: { ...base.roles, orchestrator: undefined } }), /orchestrator is required/)
   assert.throws(() => parseConfig({ ...base, roles: { ...base.roles, worker: { provider: " ", model: "x" } } }), /provider/)
   assert.throws(() => parseConfig({ ...base, checks: [] }), /non-empty array/)
   assert.throws(() => parseConfig({ ...base, checks: [{ name: "a", command: "true" }, { name: "a", command: "true" }] }), /duplicate/)
   assert.throws(() => parseConfig({ ...base, maxFixRounds: 99 }), /maxFixRounds/)
   assert.throws(() => parseConfig({ ...base, maxDiffBytes: 100 }), /maxDiffBytes/)
+  assert.throws(() => parseConfig({ ...base, maxParallel: 5 }), /maxParallel/)
 })

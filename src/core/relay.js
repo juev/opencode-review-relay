@@ -22,6 +22,9 @@ import { advisoryFindings, blockingFindings, parseReview } from "./review.js"
  * @param {{
  *   plan: { task: string, steps: Array<{ id: string, title: string, scope: string, acceptance: string[] }> },
  *   baseline: { commit: string, tree: string },
+ *   initialCandidate?: string,
+ *   checksRequired?: boolean,
+ *   claimFix?: () => boolean,
  *   config: { maxFixRounds: number, maxDiffBytes: number, fixer: boolean },
  *   env: {
  *     tree(baseTree: string): Promise<string>,
@@ -37,17 +40,17 @@ import { advisoryFindings, blockingFindings, parseReview } from "./review.js"
  * }} input
  */
 export async function runRelay(input) {
-  const { plan, baseline, config, env, ports } = input
+  const { plan, baseline, config, env, ports, initialCandidate, checksRequired = true, claimFix } = input
   const note = ports.note ?? (() => {})
 
   /** @type {RelayStep[]} */
-  const steps = plan.steps.map((step) => ({ ...step, status: "pending", fixes: 0 }))
+  const steps = plan.steps.map((step) => ({ ...step, status: initialCandidate ? "done" : "pending", fixes: 0 }))
   /** @type {Receipt[]} */
   const receipts = []
 
   const tree = () => env.tree(baseline.tree)
   let candidate = await tree()
-  if (candidate !== baseline.tree) {
+  if (candidate !== (initialCandidate ?? baseline.tree)) {
     throw new RelayError("stale_baseline", "the working tree no longer matches the approved baseline")
   }
 
@@ -97,7 +100,7 @@ export async function runRelay(input) {
   }
 
   const observe = async () => {
-    const checks = await runChecks()
+    const checks = checksRequired ? await runChecks() : []
     const { review, truncated } = await runReview()
     return { checks, review, truncated }
   }
@@ -181,6 +184,7 @@ export async function runRelay(input) {
       if (guidance.action === "stop") throw new RelayStop(guidance.reason)
       const selected = blockers.filter((blocker) => guidance.findingIds.includes(blocker.id))
       const before = await assertTree(candidate, "before the fixer ran")
+      if (claimFix && !claimFix()) fail("fix_exhausted", "the relay used all available fix rounds")
       await ports.work({
         kind: "fix",
         step,
@@ -201,6 +205,7 @@ export async function runRelay(input) {
     }
   }
 
+  if (initialCandidate) last = await repair(null, { includeChecks: checksRequired })
   while (true) {
     const pending = steps.filter((step) => step.status === "pending")
     if (pending.length === 0) break
@@ -231,7 +236,7 @@ export async function runRelay(input) {
     candidate = after
     note(`relay: ${step.id} worker finished (tree ${short(candidate)})`)
 
-    const outcome = await repair(step, { includeChecks: pending.length === 1 })
+    const outcome = await repair(step, { includeChecks: checksRequired && pending.length === 1 })
     step.status = "done"
     last = outcome
     const advisoryCount = advisoryFindings(outcome.review).length
@@ -240,7 +245,7 @@ export async function runRelay(input) {
       step: step.id,
       status: "done",
       tree: short(candidate),
-      checks: outcome.checks.every((check) => check.ok) ? "pass" : "fail",
+      checks: !checksRequired ? "deferred" : outcome.checks.every((check) => check.ok) ? "pass" : "fail",
       blocking: blockingCount,
       advisories: advisoryCount,
       fixes: step.fixes,
@@ -257,6 +262,7 @@ export async function runRelay(input) {
     candidateTree: candidate,
     steps,
     checks: last?.checks ?? [],
+    checksRequired,
     review: last?.review ?? null,
     diffTruncated: last?.truncated ?? true,
   })
@@ -285,7 +291,6 @@ export function approvalMessages(result) {
   const messages = [[
     `relay: approved — ${result.steps.length} step(s), ${result.fixRounds} fix round(s)`,
     `candidate tree ${tree}; checks passed; reviewer approved with no blocking findings.`,
-    "Changes are uncommitted in your working tree. The relay never commits.",
   ].join("\n")]
   // Stay under both hosts' receipt caps without silently dropping findings.
   for (let offset = 0; offset < result.advisories.length; offset += 4) {

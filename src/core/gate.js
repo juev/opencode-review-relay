@@ -9,6 +9,7 @@ import { ADVISORY_SEVERITIES } from "./review.js"
  *   checks: Array<{ name: string, ok: boolean }>,
  *   review: import("./review.js").Review | null,
  *   diffTruncated: boolean,
+ *   checksRequired?: boolean,
  *   fixExhausted?: boolean,
  * }} input
  * @returns {{ approved: boolean, blockers: Array<{ code: string, message: string }> }}
@@ -30,9 +31,9 @@ export function evaluateGate(input) {
     blockers.push({ code: "diff_truncated", message: "the cumulative diff was truncated" })
   }
 
-  if (!Array.isArray(input.checks) || input.checks.length === 0) {
+  if (input.checksRequired !== false && (!Array.isArray(input.checks) || input.checks.length === 0)) {
     blockers.push({ code: "checks_missing", message: "no operator-configured checks ran" })
-  } else {
+  } else if (Array.isArray(input.checks)) {
     const failed = input.checks.filter((check) => !check.ok)
     if (failed.length > 0) {
       blockers.push({

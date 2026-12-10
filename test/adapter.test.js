@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import os from "node:os"
 
-import { READ_ONLY_PERMISSIONS, createOpencodeHost, extractFinalAssistant } from "../src/adapter/opencode.js"
+import { REVIEWER_PERMISSIONS, WRITER_PERMISSIONS, createOpencodeHost, extractFinalAssistant } from "../src/adapter/opencode.js"
 import { parseConfig } from "../src/config.js"
 
 const options = {
@@ -31,12 +31,20 @@ function fakeCtx() {
   const synthetics = []
   const generated = []
   const removed = []
+  const entries = []
   const sessions = new Map()
   let seq = 0
 
   const ctx = {
     location: { directory: os.tmpdir() },
     session: {
+      instructions: {
+        entry: {
+          async put(input) {
+            entries.push(input)
+          },
+        },
+      },
       async create(input) {
         seq += 1
         const id = `ses_${seq}`
@@ -81,7 +89,7 @@ function fakeCtx() {
       },
     },
   }
-  return { ctx, created, prompts, synthetics, generated, removed }
+  return { ctx, created, prompts, synthetics, generated, removed, entries }
 }
 
 test("role sessions use their models and the real checkout directory, never a parent link", async () => {
@@ -113,10 +121,10 @@ test("role sessions use their models and the real checkout directory, never a pa
   assert.deepEqual(fake.created[1].model, { providerID: "flash", id: "flash-2-fix" })
   assert.deepEqual(fake.created[2].model, { providerID: "sol", id: "sol-1" })
 
-  // Planner and reviewer are read-only; workers and fixers are not narrowed here.
-  assert.deepEqual(fake.created[2].permissions, READ_ONLY_PERMISSIONS)
-  assert.equal(fake.created[0].permissions, undefined)
-  assert.equal(fake.created[1].permissions, undefined)
+  // Reviewers lose writes and shell; workers and fixers lose shell but keep writes.
+  assert.deepEqual(fake.created[2].permissions, REVIEWER_PERMISSIONS)
+  assert.deepEqual(fake.created[0].permissions, WRITER_PERMISSIONS)
+  assert.deepEqual(fake.created[1].permissions, WRITER_PERMISSIONS)
 
   for (const session of fake.created) {
     assert.deepEqual(session.location, { directory: root })
@@ -131,13 +139,25 @@ test("role sessions use their models and the real checkout directory, never a pa
   assert.equal(fake.created.length, 3)
 })
 
-test("read-only permissions deny everything then allow the three reading tools", () => {
-  assert.deepEqual(READ_ONLY_PERMISSIONS, [
-    { action: "*", resource: "*", effect: "deny" },
-    { action: "read", resource: "*", effect: "allow" },
-    { action: "glob", resource: "*", effect: "allow" },
-    { action: "grep", resource: "*", effect: "allow" },
-  ])
+test("role profiles only deny, so operator denials are never overridden", () => {
+  for (const profile of [REVIEWER_PERMISSIONS, WRITER_PERMISSIONS]) {
+    assert.ok(profile.every((rule) => rule.effect === "deny"), "no allow rule may be appended after the agent's rules")
+    assert.ok(
+      !profile.some((rule) => rule.action === "*" && rule.resource === "*"),
+      "no wildcard rule: it would also override narrower operator rules",
+    )
+    assert.ok(
+      profile.some((rule) => rule.action === "external_directory" && rule.effect === "deny"),
+      "reads and writes stay in the stage",
+    )
+  }
+  assert.ok(REVIEWER_PERMISSIONS.some((rule) => rule.action === "edit" && rule.effect === "deny"))
+  assert.ok(!WRITER_PERMISSIONS.some((rule) => rule.action === "edit"), "writers keep edit")
+  for (const profile of [REVIEWER_PERMISSIONS, WRITER_PERMISSIONS]) {
+    for (const action of ["shell", "subagent", "webfetch", "websearch", "artifact_publish", "question"]) {
+      assert.ok(profile.some((rule) => rule.action === action && rule.effect === "deny"), `${action} is denied`)
+    }
+  }
 })
 
 test("worker and fixer prompts carry the trusted contract, exact tree and brief", async () => {
@@ -169,6 +189,81 @@ test("worker and fixer prompts carry the trusted contract, exact tree and brief"
   assert.match(fixer, /Approved step contract/)
   assert.match(fixer, /Current working tree ID \(exact\): tree-id/)
   assert.match(fixer, /check output tail:\n {4}SCOPED_CHECK_TAIL/)
+
+  await host.work({
+    kind: "fix",
+    step: null,
+    plan: { task: "t", steps: [step, { ...step, id: "S2", scope: "src/y.js", acceptance: ["combined behavior"] }] },
+    brief: stepBrief,
+    candidateTree: "tree-id",
+    findings: [],
+  })
+  assert.match(fake.prompts[2].text, /Approved plan for the final candidate/)
+  assert.match(fake.prompts[2].text, /src\/x\.js/)
+  assert.match(fake.prompts[2].text, /src\/y\.js[\s\S]+combined behavior/)
+})
+
+test("captured rules reach role sessions once as a session instruction entry", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({
+    ctx: fake.ctx,
+    config: parseConfig(options),
+    parentSessionID: "parent",
+    repoRoot: os.tmpdir(),
+    rules: "GLOBAL_RULE\n\nPROJECT_RULE",
+  })
+  await host.work({ kind: "step", step, plan: { task: "t", steps: [step] }, brief: stepBrief, candidateTree: "tree-id" })
+  assert.equal(fake.entries.length, 1, "one instruction entry per role session")
+  assert.equal(fake.entries[0].sessionID, "ses_1")
+  assert.equal(fake.entries[0].key, "relay-plan-rules")
+  assert.match(fake.entries[0].value, /GLOBAL_RULE\n\nPROJECT_RULE/)
+  assert.match(fake.entries[0].value, /approved Plan/, "the block names its provenance")
+  assert.doesNotMatch(fake.prompts[0].text, /GLOBAL_RULE|PROJECT_RULE/, "rules are system state, not duplicated in the prompt")
+
+  // The stateless orchestrator has no session, so its rules travel in the prompt.
+  await host.brief({
+    phase: "step",
+    plan: { task: "t", steps: [] },
+    step,
+    index: 1,
+    total: 1,
+    receipts: [],
+    candidateTree: "tree-id",
+  })
+  assert.match(fake.generated[0].prompt, /GLOBAL_RULE\n\nPROJECT_RULE/)
+  assert.equal(fake.entries.length, 1, "the orchestrator never gets a session entry")
+})
+
+test("an empty rule set still marks the role session for the context filter", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({
+    ctx: fake.ctx,
+    config: parseConfig(options),
+    parentSessionID: "parent",
+    repoRoot: os.tmpdir(),
+    rules: "",
+  })
+  await host.work({ kind: "step", step, plan: { task: "t", steps: [step] }, brief: stepBrief, candidateTree: "tree-id" })
+  assert.equal(fake.entries.length, 1)
+  assert.equal(fake.entries[0].key, "relay-plan-rules")
+  assert.equal(fake.entries[0].value, "", "empty rules still mark the session")
+})
+
+test("a host without session instructions fails the run instead of running without rules", async () => {
+  const fake = fakeCtx()
+  delete fake.ctx.session.instructions
+  const host = createOpencodeHost({
+    ctx: fake.ctx,
+    config: parseConfig(options),
+    parentSessionID: "parent",
+    repoRoot: os.tmpdir(),
+    rules: "PROJECT_RULE",
+  })
+  await assert.rejects(
+    host.work({ kind: "step", step, plan: { task: "t", steps: [step] }, brief: stepBrief, candidateTree: "tree-id" }),
+    (error) => error.code === "host_instructions_unavailable",
+  )
+  assert.equal(fake.prompts.length, 0, "no model request runs without the approved rules")
 })
 
 test("sessions are kept by default and removed when configured", async () => {

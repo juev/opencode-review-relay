@@ -70,6 +70,7 @@ test("planHash is order-independent and sensitive to step changes", () => {
   const plan = parsePlan(plannerOutput(), { task })
   const reordered = {
     steps: plan.steps.map((step) => ({
+      dependsOn: step.dependsOn,
       acceptance: step.acceptance,
       scope: step.scope,
       title: step.title,

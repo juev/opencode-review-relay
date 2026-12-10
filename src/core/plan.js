@@ -10,7 +10,7 @@ export const MAX_SCOPE_CHARS = 4000
 export const MAX_TITLE_CHARS = 200
 export const MAX_ACCEPTANCE_CHARS = 500
 
-/** @typedef {{ id: string, title: string, scope: string, acceptance: string[] }} PlanStep */
+/** @typedef {{ id: string, title: string, scope: string, acceptance: string[], dependsOn: string[] }} PlanStep */
 /** @typedef {{ format: string, task: string, steps: PlanStep[] }} Plan */
 
 /**
@@ -27,6 +27,7 @@ export function planHash(plan) {
       title: step.title,
       scope: step.scope,
       acceptance: step.acceptance,
+      dependsOn: step.dependsOn,
     })),
   }
   return createHash("sha256").update(canonicalJson(material)).digest("hex")
@@ -56,6 +57,12 @@ export function validatePlan(value, { task, maxSteps = 12 }) {
     const id = requireText(step.id, 32)
     if (!PLAN_ID.test(id)) throw new TypeError(`step ${index + 1} has an invalid id`)
     if (seen.has(id)) throw new TypeError(`duplicate step id ${id}`)
+    // Omitted dependencies serialize the step; only explicit independence enables parallel work.
+    const dependsOn = step.dependsOn === undefined ? [...seen].slice(-1) : step.dependsOn
+    if (!Array.isArray(dependsOn) || new Set(dependsOn).size !== dependsOn.length ||
+        dependsOn.some((dependency) => typeof dependency !== "string" || !seen.has(dependency))) {
+      throw new TypeError(`step ${id} dependsOn must contain only distinct earlier step IDs`)
+    }
     seen.add(id)
     const title = requireText(step.title, MAX_TITLE_CHARS)
     const scope = requireText(step.scope, MAX_SCOPE_CHARS)
@@ -66,7 +73,7 @@ export function validatePlan(value, { task, maxSteps = 12 }) {
     if (rawAcceptance.length > 10) throw new TypeError(`step ${id} has more than 10 acceptance items`)
     const acceptance = rawAcceptance.map((item) => requireText(item, MAX_ACCEPTANCE_CHARS))
     if (acceptance.length === 0) throw new TypeError(`step ${id} needs acceptance criteria`)
-    return { id, title, scope, acceptance }
+    return { id, title, scope, acceptance, dependsOn }
   })
 
   return { format: PLAN_FORMAT, task: boundTask, steps }
@@ -86,6 +93,21 @@ export function parsePlan(text, options) {
     throw new TypeError(`planner did not return JSON: ${error.message}`)
   }
   return validatePlan(raw, options)
+}
+
+export function nativePlanInstructions(maxSteps) {
+  return `Plan normally and keep the discussion read-only. When presenting a complete plan ready for the user to execute, include the following exact fenced format at the very end of your response (no other relay-plan fence). Use 1–${maxSteps} ordered steps, concrete scope and observable acceptance criteria. List earlier step IDs in dependsOn. Use [] only for independently writable steps; if unsure, depend on the preceding step. Do not include commit, push, publish or other external side effects as steps. Do not output the block when still asking the user questions.\n\n\`\`\`relay-plan\n{"steps":[{"id":"S1","title":"…","scope":"…","acceptance":["…"],"dependsOn":[]}]}\n\`\`\``
+}
+
+export function parseNativePlan(text, options) {
+  if (typeof text !== "string" || (text.match(/^```relay-plan\s*$/gm) ?? []).length !== 1) {
+    throw new TypeError("the selected Plan response has no unique complete relay plan")
+  }
+  const match = /^```relay-plan[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?![\s\S])/m.exec(text.trim())
+  if (!match || match.index + match[0].length !== text.trim().length) {
+    throw new TypeError("the relay-plan block must be the final part of the Plan response")
+  }
+  return validatePlan(JSON.parse(match[1]), options)
 }
 
 /**

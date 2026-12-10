@@ -121,17 +121,18 @@ Reply with a short summary of the change and where it lives. Do not paste diffs 
  * @param {{
  *   task: string,
  *   step: { id: string, title: string, scope: string, acceptance: string[] } | null,
+ *   steps: Array<{ id: string, title: string, scope: string, acceptance: string[] }>,
  *   findings: Array<{ id: string, kind: string, summary: string, file?: string, instruction?: string, tail?: string }>,
  *   candidateTree: string,
  *   brief: { objective: string, approach: string[], guardrails: string[], verification: string[] },
  * }} input
  */
-export function fixerPrompt({ task, step, findings, candidateTree, brief }) {
+export function fixerPrompt({ task, step, steps, findings, candidateTree, brief }) {
   return `You are the fixer in a review relay. A fresh reviewer found blocking issues in the current candidate.
 
 Overall task:
 ${task}
-${step ? `Approved step contract (trusted; unchanged):\n${contractLines(step)}` : "Final candidate."}
+${step ? `Approved step contract (trusted; unchanged):\n${contractLines(step)}` : `Approved plan for the final candidate (trusted; unchanged):\n${planSteps(steps)}`}
 
 Current working tree ID (exact): ${candidateTree}
 
@@ -229,6 +230,7 @@ Rules:
 - Give a concrete objective, an ordered approach, guardrails (what must not change) and verification steps.
 - Do not request unrelated refactors, setup, commits, or later steps.
 - Do not claim the work is done, approved, or safe; the plugin decides that.
+- Recommend only lightweight local verification; heavy checks belong in CI, never a local fallback.
 - Never include raw logs, diffs, file contents, or tool transcripts.
 - Stop only when a human decision is genuinely required.
 
@@ -276,6 +278,7 @@ Rules:
 - Select a bounded subset of the listed blocker IDs in findingIds. Omitting findingIds means all open blockers. Never invent IDs.
 - Do not restate or alter the approved scope or acceptance criteria; the plugin supplies those to the fixer unchanged.
 - Do not ask the fixer to bypass checks, change the gate, commit, or approve the work.
+- Recommend only lightweight local verification; heavy checks belong in CI, never a local fallback.
 - Never include raw logs, diffs, file contents, or tool transcripts.
 - Stop only when a human decision is genuinely required.
 

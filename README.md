@@ -1,296 +1,79 @@
 # opencode-review-relay
 
-A plan-first review relay for [OpenCode](https://opencode.ai) 2.x. You get a
-read-only planner, deterministic step dispatch, a tool-free orchestrator that
-writes small guidance briefs, scoped worker steps, bounded fixes, and an
-independent reviewer that judges the real cumulative Git diff. Nothing is
-approved unless the plugin's own gate passes.
+An OpenCode 2.x plugin that runs an approved Plan in isolated workspaces, with independent review before any changes reach your checkout.
 
-```
-/relay-plan add a --json flag to the CLI
-   ↳ read-only planner drafts steps; nothing is executed
-/relay-run <plan-hash>
-   ↳ approve that exact plan and start
-```
+## Use it
 
-Requires OpenCode **2.5.1** with `@opencode/plugin` **2.5.1**, Git, and a POSIX
-shell for checks.
+1. Select OpenCode's **Plan** agent and the planning model you want, e.g. Astra. Discuss the plan normally. The plugin asks the agent to end the proposed plan with a structured `relay-plan` block naming the steps, their scope, acceptance criteria and dependencies.
+2. Leave Plan. OpenCode shows a confirmation form for that plan and its source snapshot. Choose **Run** to execute. Changing agents alone does not start the relay. Cancel leaves your files alone. The plan must be a completed response from the native Plan agent inside the current Plan entry and before the Plan exit; a Build response, an unfinished turn or a reverted transcript is never approved.
+3. The relay posts short status receipts. It applies the approved combined change to your working files only after the final reviewer and all required checks pass. It does not stage or commit anything.
 
-## What a run guarantees
+If your files change after the plan snapshot, keep your edits and plan again. There is no need to commit or stash pre-existing work.
 
-- `/relay-plan` only reads. The planner session is created with a permission
-  ruleset that denies every action except `read`, `glob` and `grep`.
-- The candidate is bound to Git tree SHAs, not to model claims. A run starts
-  only when the working tree is clean and identical to the recorded baseline.
-- Steps run **sequentially** in one working tree, in plan order chosen by the
-  plugin. Each step gets a fresh worker session; each repair gets a fresh fixer
-  session; each review round gets a fresh reviewer session.
-- The orchestrator model has no tools, no shell and no review tools. It authors
-  a bounded structured brief for each worker and fixer. The plugin supplies the
-  approved scope and acceptance criteria unchanged, and the brief cannot alter
-  them.
-- The reviewer receives the full cumulative `git diff` from the baseline and
-  the acceptance criteria — never a worker transcript.
-- `blocking` review findings trigger a fix. `minor` and `nit` findings are
-  advisory: they are kept in the final report for the exact accepted candidate
-  but do not block. Failed mandatory checks, a truncated diff and stale trees
-  still block.
-- `approved` is emitted only when **all** of these hold: every plan step is
-  done, every operator-configured check passes, the reviewer approved without a
-  blocking finding, the diff was not truncated, and the candidate tree differs
-  from the baseline.
-- The relay never commits, pushes, resets, checks out, cleans or stashes. It
-  never writes your real Git index. It never discards changes.
+## Install and configure
 
-## Install
-
-After cloning the repository and running `npm ci` in the checkout, add this to `opencode.jsonc`:
+Requires OpenCode **2.5.1**, Node.js **22+**, Git (also for diff storage in non-Git directories), and a POSIX shell for checks. Run `npm ci` in the plugin checkout, then add it to `opencode.jsonc`:
 
 ```jsonc
 {
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    {
-      "package": "/absolute/path/to/opencode-review-relay",
-      "options": {
-        "roles": {
-          "planner": { "provider": "astra", "model": "astra-reasoner" },
-          "orchestrator": { "provider": "sol", "model": "sol-1" },
-          "worker": { "provider": "flash", "model": "flash-2" },
-          "fixer": { "provider": "flash", "model": "flash-2-fix" },
-          "reviewer": { "provider": "sol", "model": "sol-1" }
-        },
-        "checks": [{ "name": "unit", "command": "npm test" }]
-      }
+  "model": "planning/astra",
+  "plugins": [{
+    "package": "/absolute/path/to/opencode-review-relay",
+    "options": {
+      "roles": {
+        "orchestrator": { "provider": "routing", "model": "sol" },
+        "worker": { "provider": "coding", "model": "flash" },
+        "reviewer": { "provider": "reviewing", "model": "sol" }
+      },
+      "checks": [{ "name": "unit", "command": "npm test" }]
     }
-  ]
+  }]
 }
 ```
 
-Local checkout: use `"package": "/absolute/path/to/opencode-review-relay"` (a
-directory, not a file). See `opencode.jsonc.example` for the full option set.
-
-The provider/model names above are only examples. The plugin uses exactly the
-pairs you configure; it has no built-in models. `fixer` is optional — see
-[Fixer](#fixer).
-
-## Roles
-
-| Role | Purpose | Tools | Fresh session |
-| --- | --- | --- | --- |
-| planner | explore the repo and draft the step plan | read/glob/grep only | per `/relay-plan` |
-| orchestrator | author a bounded guidance brief for each worker/fixer | none (stateless `generate.text`) | no session |
-| worker | implement one scoped step | agent defaults | per step |
-| fixer | resolve the selected blocking findings | agent defaults | per fix |
-| reviewer | judge the cumulative diff against acceptance | read/glob/grep only | per review round |
-
-Independence here means a **separate role and a fresh session with no shared
-conversation** — not a different model. Any roles may use the same
-provider/model; `roles.fixer` defaults to the worker's model when omitted.
-The planner and reviewer do not have to differ from the orchestrator either.
-
-## Workflow
-
-1. `/relay-plan <task>` checks that the repository is clean at `HEAD`, runs the
-   read-only planner, validates the plan format, and stores it as **pending**
-   for the current session. The plan is printed as a short receipt.
-2. `/relay-run <plan-hash>` in the same session re-checks the directory, the exact plan
-   bytes and hash, the baseline commit and a clean working tree. Only then does
-   it consume the pending plan (single use) and start.
-3. For each step, the plugin picks the first pending step in plan order. The
-   tool-free orchestrator writes a bounded brief (objective, approach,
-   guardrails, verification) while the plugin supplies the approved scope and
-   acceptance criteria unchanged. A fresh worker implements that step only. The
-   plugin fingerprints the tree; no change is a failure.
-4. Configured checks run. A fresh reviewer reads the cumulative diff and the
-   acceptance criteria for the steps reached so far. The last review covers
-   the entire approved plan and all configured checks must pass at that point.
-5. If there are blocking findings or failing checks, the orchestrator may select
-   a bounded subset of the open blocker IDs and write a repair brief. A fresh
-   fixer resolves only those blockers, and a fresh reviewer reviews again. The
-   total number of fixes is capped by `maxFixRounds`. Advisory (`minor`/`nit`)
-   findings do not trigger a fix.
-6. The gate runs only on the current candidate. A stale tree, failed check,
-   truncated diff, inconsistent review or any blocking finding blocks approval.
-   Advisory findings on the final candidate are recorded and shown in the final
-   report.
-
-Anything ambiguous, malformed or non-progressing fails the run with a stable
-code instead of approving.
-
-## Git fingerprinting
-
-The plugin computes a tree SHA for the working tree with a **temporary index**
-(`GIT_INDEX_FILE` in a throwaway directory):
-
-1. seed the temp index from the baseline tree (`git read-tree <tree>`);
-2. `git add -A` to stage tracked edits, deletions and untracked non-ignored
-   files into that temp index;
-3. `git write-tree` to get the candidate tree SHA;
-4. `git diff-tree -r -p --no-renames` between baseline and candidate for the
-   review diff.
-
-Your `.git/index`, working tree, refs and stash are never written. The tests
-assert that a staged change survives fingerprinting byte-for-byte.
-
-### What is covered
-
-- Tracked file edits, additions and deletions.
-- Untracked files that Git does not ignore.
-
-### What is not covered
-
-- **Ignored files.** Anything matched by `.gitignore` is invisible to the
-  fingerprint, the diff and the reviewer. A worker can write ignored build
-  output, caches or logs without the relay noticing. If ignored files matter
-  for your task, commit a fixture instead of relying on them.
-- Binary changes are reported as `Binary files differ`; the reviewer sees that
-  a file changed but not its content. Do not expect approval on binary-heavy
-  work without additional checks.
-- Changes made outside the repository top level, submodule contents, and files
-  changed and reverted between two observations.
-
-The relay always covers the **whole repository top level**, even if OpenCode was
-started in a subdirectory.
-
-## Trust boundaries
-
-There is **no sandbox**. This is a review workflow, not a security boundary.
-
-- Workers and fixers get your agent's normal permissions. They can read any file
-  the agent can read (including secrets in the checkout), run commands, use the
-  network and modify anything in the repository. Use a dedicated worktree or
-  checkout for untrusted tasks.
-- The planner and reviewer are narrowed with a deny-all ruleset that then allows
-  `read`, `glob` and `grep`. This relies on OpenCode permission enforcement and
-  on those tools being read-only; it is not an OS sandbox.
-- The orchestrator never gets tools or a session, only `generate.text`. Its
-  brief is guidance: the plugin still supplies the approved scope, acceptance
-  criteria and exact tree ID to the worker, and the worker cannot change them.
-  The brief author receives verified blocker IDs/summaries but no raw check logs,
-  diff text or transcripts. A brief that tries to set protected fields or the
-  gate fails closed.
-- Checks are arbitrary operator-configured shell commands. Treat them as trusted
-  code; they run with your environment. Use lightweight local checks only and
-  run heavy verification in CI.
-- Git clean/smudge filters and `textconv` drivers can execute programs. The relay
-  disables `textconv` and external diffs for its own diff, but `git add` still
-  honours repository attributes. Only run this in repositories you trust.
-- Role sessions are separate entries titled `relay · …`, linked only by
-  metadata. OpenCode 2.5.1 would automatically forward a native child session's
-  complete final text to its parent. Set `keepSessions: false` to remove
-  successful role sessions; this also removes the full planner transcript.
-- The parent session receives only short synthetic status receipts. Command
-  notifications can wake the interactive session; the configured orchestration
-  model is a separate tool-free call and receives neither worker transcripts nor
-  raw check logs.
-- The pending plan lives in OpenCode plugin storage, keyed by the parent session.
-  It contains the task, plan and baseline commit/tree — no file contents.
-
-## Fixer
-
-`roles.fixer` is optional. When omitted it uses the worker's provider/model, but
-still runs in its own fresh fixer session with only the selected blockers in
-context. Fixes are bounded by `maxFixRounds` (total per run) and scoped to the
-blocker IDs the orchestrator selected in its repair brief. The fixer receives
-the authoritative blocker evidence, including a scoped tail for a failing check,
-while the orchestrator receives only blocker IDs and summaries.
-
-## Review severity
-
-The reviewer is told to reserve `blocking` for a defect, regression, missed
-acceptance criterion, data-loss or corruption risk, security problem,
-compatibility break, or other real correctness risk. `minor` and `nit` are
-advisory. To fail closed, a missing severity defaults to `blocking`,
-`approve` with a blocking finding is malformed, and `changes_requested`
-without at least one blocking finding is malformed.
-
-## Guidance briefs
-
-The tool-free orchestrator returns a bounded JSON brief: `objective`,
-`approach`, `guardrails` and `verification`, plus an optional `findingIds`
-subset during a repair. Unknown fields are rejected, so the model cannot supply
-its own `scope`, `acceptance`, `verdict` or gate bypass. The plugin always
-passes the approved scope/acceptance and the exact current tree ID separately,
-and the worker treats the brief as guidance rather than an enforcement or
-completion signal. A brief may instead return `{"action":"stop","reason":"…"}`
-when a human decision is genuinely required.
-
-## Configuration
+Use provider/model IDs available in your OpenCode installation. Plan uses the model selected in OpenCode, not a `roles.planner` entry. The optional `roles.fixer` defaults to the worker's provider/model. At least one trusted check is required. See `opencode.jsonc.example` for all options.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `roles.planner` | required | `{ provider, model }` for the read-only planner |
-| `roles.orchestrator` | required | tool-free model that writes structured briefs and may stop |
-| `roles.worker` | required | model for step workers |
-| `roles.reviewer` | required | model for reviewers (separate session, model may match the worker) |
-| `roles.fixer` | worker model | optional fixer model; separate session, defaults to `roles.worker` |
-| `checks` | required | non-empty `[{ name, command, timeoutMs? }]`; at least one is required to approve |
-| `maxFixRounds` | `3` | total fix dispatches per run (`0`–`10`) |
-| `maxDiffBytes` | `120000` | diff budget; exceeding it truncates and blocks approval |
-| `maxSteps` | `12` | planner step cap (`1`–`30`) |
-| `sessionTimeoutMs` | `1800000` | per-session idle wait before interrupt/fail |
-| `keepSessions` | `true` | keep role sessions for inspection |
+| `maxParallel` | 2 | Concurrent independent Git steps (1–4); non-Git runs are sequential |
+| `maxFixRounds` | 3 | Total fix dispatches across the run (0–10) |
+| `maxDiffBytes` | 120000 | Diff size limit; truncated reviews cannot approve |
+| `maxSteps` | 12 | Steps per plan (1–30) |
+| `sessionTimeoutMs` | 1800000 | Idle wait limit for a role session |
+| `keepSessions` | true | Keep successful child sessions for inspection |
 
-`checks` is deliberately non-empty: a relay that approves without running any
-operator check would be a rubber stamp.
+## What runs
 
-## Failure codes
+- **Plan:** OpenCode's native planning session and native rule discovery.
+- **Orchestrator:** a tool-free model call that writes a bounded brief (objective, approach, guardrails, verification) for each worker or fixer. The plugin, not the model, controls ordering, scope, acceptance criteria and the approval gate. The orchestrator never reviews code and receives no child transcripts, raw check logs or diffs.
+- **Worker/fixer:** fresh sessions in the candidate's stage. A fixer receives only the selected blocker IDs and evidence. They keep the operator's agent rules and add denials only: no shell, Code Mode, `cd`, subagent, web or out-of-stage filesystem access. Every native `read`/`write`/`edit`/`patch`/`grep`/`glob` path is resolved through existing symlinks by the public `tool.execute.before` hook and refused when it leaves the stage; edits stay in the stage.
+- **Reviewer:** a fresh session with read/glob/grep tools, no write, edit or shell, and the exact candidate diff, not the worker's transcript. `blocking` findings trigger fixes with another fresh review. `minor` and `nit` are reported without blocking. A combined review and required checks run after all steps integrate.
 
-| Code | Meaning |
-| --- | --- |
-| `invalid_config` | options missing or inconsistent |
-| `not_a_git_repository` | the session directory is not inside a Git repository |
-| `git_missing` / `git_failed` / `git_output_too_large` | Git could not be run or failed |
-| `no_baseline_commit` | the repository has no `HEAD` commit |
-| `malformed_plan` | planner output is not a valid step plan |
-| `malformed_brief` | orchestrator brief is malformed, out of bounds, or changes a protected field |
-| `dirty_repo` / `baseline_changed` / `plan_binding_failed` | the start preconditions no longer hold (reported as text) |
-| `stale_baseline` | the tree changed between approval and run start |
-| `stale_tree` | the tree changed outside a worker/fixer dispatch (or during checks/review) |
-| `no_progress` | a worker or fixer produced no tree change |
-| `malformed_review` | reviewer output is malformed or self-contradictory |
-| `fix_exhausted` | the fix budget ran out |
-| `gate_blocked` | final gate rejected the candidate |
-| `session_timeout` / `session_error` / `incomplete_result` / `empty_result` | a role session failed |
-| `diff_failed` / `fingerprint_failed` | Git plumbing failed |
+The relay captures the exact policy of the request that produced the approved plan: the host's initial global/project/cwd rule epoch, every chronological instruction-update notice before that Plan response, and the guidance the planner read through native reads. The capture is bound to the request's own anchor and policy tail, so an uncaptured turn never inherits an earlier capture. Execution roles receive that block once as system state, including the tool-free orchestrator; `AGENTS.md` copies that exist only in a candidate stage, and the stage's chronological rule notices, are removed from role requests rather than re-injected. If an applicable `AGENTS.md` cannot be read (OpenCode treats `EACCES`/`EPERM` as absent) or the host's captured rules do not include it, the handoff refuses instead of approving a partial policy. The audit also follows the `read` calls serialised in that request: an ordinary nested read whose only applicable `AGENTS.md` is unreadable reports no instruction path at all, so the requested file and the request's own working directory are used to restore the directories OpenCode walked. That does not grant more tools or inherit the Plan conversation; each role's deny-only profile applies on top of the operator's agent and policy rules.
 
-## Failure recovery
+The relay also refuses a handoff whose working directory it cannot prove. The native `cd` tool (present only with `experimental.machines`) calls `setCwd`, which changes the effective directory of later steps without writing a `location-switched` message, and a native move can be followed by a committed revert that removes the message. The plugin therefore does not treat the absence of a marker, or a fresh-looking transcript, as evidence that nothing moved. It requires a positive anchor: a live native `session.created` event, observed by this plugin instance on its own event subscription, carrying the plugin's own Location directory in `event.data.location`, for a session without a `parentID` (a fork carries one and is refused, as is an import with inherited history), and the event's durable `created` timestamp must match the host's own `session.get().time.created` while no committed context message predates that event. The timestamp check is what separates an ordinary import: pinned 2.5.1 `SessionTransfer.import` publishes the same top-level `session.created` at the destination, prepopulates the imported messages, and then rewrites the stored creation time to the exported session's historic value. A native creation stores the event time instead, so an imported session is refused as such rather than trusted on `parentID` alone or on a transcript shape. The first native prompt racing the event is tolerated because its messages were created at or after it. One case remains indistinguishable through the public API: an import whose stored `time.created` equals the import event's own millisecond (a forged payload aimed at the import instant, or an import landing in the same millisecond as the source session's creation) and that carries no messages looks exactly like a native creation. A real 2.5.1 probe exports an empty session, deletes it, and imports it into a second directory: the import emits a top-level `session.created` with no `parentID` at the destination and an empty context, but its event time is later than the restored stored creation time, so this implementation refuses it. Closing the remaining case needs an explicit, provably owned session-creation entry point in the host (for example a creation API that records its own origin or returns an identity the plugin itself created), which is a product decision and is not emulated here with custom commands or a weakened gate. A host that omits, replays or disconnects the creation stream, or whose `session.get` disagrees with the event, has no anchor and the handoff fails closed. The creation stream is live and volatile and is never replayed, so after a plugin reload or restart there is no anchor. Provenance is then frozen from the first conversation turn: the `core/environment` directory in that request must equal the anchor's creation directory, and every later request must still resolve to it. The first mismatch is a durable invalidation, and a fresh-looking first turn with no anchor is held pending, never trusted, so a reverted old session cannot bootstrap by erasing its messages. The creation proof, the held request and the invalidation share one bounded per-session record: eviction drops all three together, so an evicted session has no proof and a later request cannot mint one (it is held again and refused); the lifetimes are never allowed to diverge. A native `session.moved` event invalidates immediately and cancels an open form even when no message survives; a `session.forked` event invalidates as well. Directory changes are also technically prevented while planning: the `cd` tool is refused for every Plan turn and for any tracked relay session, and the request directory is re-checked when the form is offered and again when the run starts. A plan whose request resolved elsewhere, a session with inherited history, or a session the relay did not see created (including every still-existing session after a reload, even one that looks empty) offers nothing and reports the recovery: start a fresh session directly in the intended directory, switch to Plan before the first prompt, and do not move or `cd` it. This relies on the pinned 2.5.1 host publishing `session.created` with `data.sessionID`/`data.location` and delivering live events; a host that omits, replays or disconnects that stream has no anchor and the handoff fails closed. A compaction checkpoint (any `compaction` record that is not a `failed` attempt) is still refused because it drops the earlier `read` tool-call parts; a structured `location-switched` message, when present, remains an additional fail-closed signal. A stable session keeps the nested-read behavior above.
 
-A run is single-use: `/relay-run` consumes the pending plan before dispatch. If
-it fails, inspect the message, fix the repository or configuration, then run
-`/relay-plan` again. A stale or moved baseline always requires a new plan —
-that is the point of binding the exact bytes you approved.
+## Workspaces and trust
+
+Start Plan on a clean, checked-out Git branch with an existing commit. Staged, unstaged or non-ignored untracked files block the relay; it never stashes them. Independent steps use detached worktrees from the approved base. Incompatible overlaps, a changed source branch or commit, and new local edits block integration. Once the combined candidate passes review and checks, `git merge --ff-only` advances the original branch, index and working tree to the exact reviewed commit. Nothing is pushed.
+
+Automatic integration targets Linux x86-64 or arm64 on ext-family filesystems and Apple Silicon macOS on local, writable APFS with ownership enabled. Both require `python3` for the metadata preflight. The relay refuses paths where Git could change existing access or discard unsupported metadata such as ACLs or extended attributes. It refuses ambiguous APFS spellings and does not overwrite ignored files. On refusal after review it reports the approved commit and its private Git store. It does not reset or roll back the live checkout.
+
+Ignored files are not copied; do not rely on local caches or untracked ignored configuration during checks. Nested repositories and submodules are not accepted by the snapshotter. Binary diffs identify changes without giving the reviewer a textual patch.
+
+**This is not an OS sandbox.** A worktree prevents accidental collisions between cooperating writers, not access to the host. The native path check is a realpath boundary at `tool.execute.before`; it closes lexical/symlink escapes through the built-in tools, but a symlink swapped between the check and the tool's own resolution is a residual TOCTOU window, and trusted check commands still run with host access. The reviewer is limited by OpenCode tool policy. Keep heavy checks in CI. Use this plugin only on trusted repositories and configurations.
 
 ## Development
 
 ```sh
-npm test          # node --test test/
+node --test test/plan-handoff.test.js test/opencode-rules.test.js test/stage.test.js
 runtime=$(mktemp -d)
 npm install --prefix "$runtime" @opencode/cli@2.5.1 @opencode/client@2.5.1
 OPENCODE_RUNTIME="$runtime" python3 integration/verify-oc.py
 ```
 
-Tests use only the Node standard library (`node:test`, `node:assert`) plus real
-temporary Git repositories and a simulated full loop. One test imports the real
-`@opencode/plugin` when it is installed to confirm the exported definition is
-accepted; the rest run without dependencies.
-The integration test starts the actual OpenCode server with a temporary Git
-repository and local scripted model endpoints. It checks exact role routing,
-fresh sessions, invalid plan approval, context isolation, an advisory success,
-a blocking review/fix/re-review cycle, and rejection when a mandatory check
-fails despite reviewer approval. It does not call live model providers.
-
-Layout:
-
-- `src/core/` — host-neutral logic: plan, brief and review protocols, gate,
-  relay state machine, Git fingerprinting, checks, prompts.
-- `src/adapter/opencode.js` — the single OpenCode V2 adapter.
-- `src/plugin.js` — commands and approval binding; `src/index.js` — `Plugin.define`.
-
-There is no sandbox, auto-commit, parallel dispatch, GUI/TUI part, Pi adapter or
-other feature beyond the relay described here.
+The integration fixture drives the real OpenCode server, agent switch and confirmation form, with scripted local model endpoints rather than live accounts. It verifies role routes, `AGENTS.md`, fresh review, advisory approval, a blocking fix, failed checks, cancellation and refusal of a stale snapshot. The focused tests cover a non-Plan response, late and nested rule updates, unreadable `AGENTS.md`, exact request binding, realpath stage confinement, and working-directory provenance: a request whose cwd differs from the session Location, an inherited session with a completed turn, a fresh-looking session with no live creation event after a reload, a creation event from another Location or with a `parentID`, an import whose stored creation time or committed messages predate its event, a first request that races the creation event, a bounded-cache eviction that cannot resurrect an invalidated session, a late creation event that cannot re-anchor invalidated history, a silent cwd change that reverts, a `session.moved` event without a transcript marker, a `session.forked` event, the `cd` tool gate, confirmation-time invalidation, and refusal after a native `location-switched` or compaction checkpoint.
 
 ## License
 
-MIT. Original code; no third-party source was copied.
+MIT.

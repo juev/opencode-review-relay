@@ -1,13 +1,18 @@
 {
   // Copy the relevant parts into your opencode.jsonc.
+  // The relay only supports a Plan started in a fresh session opened in the
+  // intended directory, before any other prompt. The native cd tool (enabled by
+  // experimental.machines) is refused during Plan, and a working-directory
+  // change invalidates the handoff instead of being replayed.
   "$schema": "https://opencode.ai/config.json",
+  // OpenCode's selected model handles native planning.
+  "model": "astra/astra-reasoner",
   "plugins": [
     {
       // Absolute path to a checkout after npm ci.
       "package": "/absolute/path/to/opencode-review-relay",
       "options": {
         "roles": {
-          "planner": { "provider": "astra", "model": "astra-reasoner" },
           // Tool-free model that writes structured guidance briefs.
           "orchestrator": { "provider": "sol", "model": "sol-1" },
           "worker": { "provider": "flash", "model": "flash-2" },
@@ -23,6 +28,7 @@
         "maxFixRounds": 3,
         "maxDiffBytes": 120000,
         "maxSteps": 12,
+        "maxParallel": 2,
         "sessionTimeoutMs": 1800000,
         "keepSessions": true
       }

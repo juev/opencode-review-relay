@@ -1,23 +1,90 @@
 import { pathToFileURL } from 'node:url';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 const { OpenCode } = await import(pathToFileURL(process.env.OPENCODE_RUNTIME + '/node_modules/@opencode/client/dist/promise/index.js'));
-import { readFileSync } from 'node:fs';
-const [baseUrl, directory, ...calls] = process.argv.slice(2);
+const [baseUrl, directory, task, mode] = process.argv.slice(2);
 const client = OpenCode.make({ baseUrl, headers: { authorization: 'Basic '+Buffer.from('opencode:'+process.env.OPENCODE_PASSWORD).toString('base64') } });
-const session = await client.session.create({ location: { directory }, title: 'Relay parent' });
-const options = () => ({ signal: AbortSignal.timeout(25_000) });
-for (const part of calls) {
-  const [name, raw = ''] = part.split(/:(.*)/s);
-  let text = raw;
-  if (text === 'approved-plan') {
-    const {data} = await client.message.list({ sessionID: session.id });
-    text = data.find(message => message.type === 'synthetic' && /plan hash ([a-f0-9]{12})/.test(message.text))?.text.match(/plan hash ([a-f0-9]{12})/)[1];
-    if (!text) throw new Error('No plan hash in parent receipts');
-  }
-  await client.session.command({ sessionID: session.id, name, text }, options());
-  await client.experimental.session.wait({ sessionID: session.id }, options());
+const call = { signal: AbortSignal.timeout(50_000) };
+let sessionID;
+const messages = async () => (await client.message.list({ sessionID, limit: 100 }, call)).data;
+const fixture = () => readFileSync(directory + '/fixture.txt','utf8');
+const info = async () => await client.session.get({ sessionID }, call);
+const denyAll = (rules) => Array.isArray(rules) && rules.some((rule) => rule?.action === '*' && rule?.resource === '*' && rule?.effect === 'deny');
+const approvalForms = async () => (await client.session.form.list({ sessionID }, call)).filter(f => f.metadata?.relay?.kind === 'plan-approval');
+const inbox = async () => (await client.session.inbox.list({ sessionID }, call)).map(m => JSON.stringify(m));
+const statuses = async () => (await inbox()).join('\n');
+async function output() {
+  const all = await client.session.list({}, call);
+  console.log(JSON.stringify({ messages: await messages(), statuses: await statuses(), fixture: fixture(), forms: (await approvalForms()).map(f => f.id), sessions: (all.data ?? all.items ?? all).filter(s => s.metadata?.relay?.parentSessionID === sessionID) }));
 }
-const childResult = await client.session.list({ directory });
-const sessions = (childResult.items ?? childResult.data ?? childResult).filter(s => s.metadata?.relay?.parentSessionID === session.id);
-const parent = await client.session.get({ sessionID: session.id });
-const messages = await client.message.list({ sessionID: session.id });
-console.log(JSON.stringify({ parent, messages, sessions, fixture: readFileSync(directory + '/fixture.txt','utf8') }));
+const pluginActive = async () => {
+  try {
+    const list = (await client.plugin.list({ location: { directory } }, call)).data;
+    return list.find(p => p.id === 'review-relay' || JSON.stringify(p.source).includes('opencode-review-relay'));
+  } catch (error) {
+    if (error?.reason === 'UnexpectedStatus' && error.cause?.status === 503) return;
+    throw error;
+  }
+};
+async function until(get, name) {
+  const stop = Date.now() + 16_000;
+  while (Date.now() < stop) {
+    const data = await get();
+    if (data) return data;
+    await sleep(75);
+  }
+  throw new Error(`${name} timed out${sessionID ? `: ${JSON.stringify(await messages())}` : ''}`);
+}
+async function switchTo(agent) {
+  await client.session.switchAgent({ sessionID, agent }, call);
+}
+async function planTurn(text) {
+  await switchTo('plan');
+  await client.session.prompt({ sessionID, text }, call);
+  await client.experimental.session.wait({ sessionID }, call);
+}
+async function expectGated() {
+  const parent = await info();
+  if (!denyAll(parent.permissions)) throw new Error('Build was not gated while the approval form was open');
+}
+async function expectRestored() {
+  await until(async () => !denyAll((await info()).permissions), 'permission restore');
+}
+const loadedPlugin = await until(pluginActive, 'relay plugin listing');
+if (loadedPlugin.state?.status !== 'active') {
+  throw new Error(`relay plugin is not active: ${JSON.stringify(loadedPlugin)}`);
+}
+({ id: sessionID } = await client.session.create({ location: { directory }, title: 'Relay parent', agent: 'build' }, call));
+if (mode === 'dirty') {
+  await switchTo('plan');
+  const refused = (entry) => /Plan entry refused.*clean Git working tree/.test(entry);
+  await until(async () => (await inbox()).some(refused), 'dirty entry refusal');
+  await switchTo('build');
+  // Drain the first exit through the next entry without prompting either agent.
+  await switchTo('plan');
+  await until(async () => (await inbox()).filter(refused).length >= 2, 'second dirty entry refusal');
+} else {
+  await planTurn(task);
+  await switchTo('build');
+  const form = await until(async () => (await approvalForms())[0], 'plan approval');
+  if (fixture() !== 'original\n') throw new Error('unexpected write before approval');
+  await expectGated();
+  if (mode === 'stale') writeFileSync(directory + '/fixture.txt', 'new outside edit\n');
+  const cancel = mode === 'cancel' || mode === 'oldplan';
+  await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: cancel ? 'cancel' : 'run' } }, call);
+  const terminal = cancel ? /plan discarded/ : mode === 'stale' ? /refusing to start.*source changed/ : /relay: (approved|failed|stopped)/;
+  await until(async () => terminal.test(await statuses()), 'review relay');
+  if (mode === 'oldplan') {
+    await expectRestored();
+    const before = (await approvalForms()).map(f => f.id);
+    // A fresh Plan entry with no new plan must not resurrect the cancelled one.
+    await switchTo('plan');
+    await switchTo('build');
+    await until(async () => /no complete machine-readable plan found in this Plan session/.test(await statuses()), 'no-plan refusal');
+    const after = (await approvalForms()).map(f => f.id);
+    if (after.some(id => !before.includes(id))) throw new Error('an older plan was offered again');
+  }
+  if (cancel && fixture() !== 'original\n') throw new Error('cancel changed the fixture');
+}
+await expectRestored();
+await output();

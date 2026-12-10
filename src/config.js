@@ -2,14 +2,14 @@
 
 import { RelayError } from "./errors.js"
 
-const ROLES = ["planner", "orchestrator", "worker", "reviewer"]
+const ROLES = ["orchestrator", "worker", "reviewer"]
 const OPTIONAL_ROLES = ["fixer"]
 
 /**
  * @typedef {{ provider: string, model: string }} RoleModel
- * @typedef {{ planner: RoleModel, orchestrator: RoleModel, worker: RoleModel, reviewer: RoleModel,
+ * @typedef {{ orchestrator: RoleModel, worker: RoleModel, reviewer: RoleModel,
  *   fixer: RoleModel, checks: Array<{ name: string, command: string, timeoutMs?: number }>,
- *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
+ *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
  */
 
 /**
@@ -41,7 +41,6 @@ export function parseConfig(options) {
   const checks = parseChecks(raw.checks)
 
   return {
-    planner: parsedRoles.planner,
     orchestrator: parsedRoles.orchestrator,
     worker: parsedRoles.worker,
     reviewer: parsedRoles.reviewer,
@@ -50,6 +49,7 @@ export function parseConfig(options) {
     maxFixRounds: intOption(raw.maxFixRounds, "maxFixRounds", 3, 0, 10),
     maxDiffBytes: intOption(raw.maxDiffBytes, "maxDiffBytes", 120_000, 4_000, 2_000_000),
     maxSteps: intOption(raw.maxSteps, "maxSteps", 12, 1, 30),
+    maxParallel: intOption(raw.maxParallel, "maxParallel", 2, 1, 4),
     sessionTimeoutMs: intOption(raw.sessionTimeoutMs, "sessionTimeoutMs", 30 * 60 * 1000, 60_000, 2 * 60 * 60 * 1000),
     keepSessions: raw.keepSessions === undefined ? true : raw.keepSessions === true,
   }

@@ -5,28 +5,56 @@
 
 import { runChecks } from "../core/checks.js"
 import { diffTrees, worktreeTree } from "../core/git.js"
+import { capturedRulesBlock, CAPTURED_RULES_KEY } from "./opencode-rules.js"
+import { forgetRoleStage, registerRoleStage } from "./opencode-stage.js"
 import {
   briefFixPrompt,
   briefStepPrompt,
   fixerPrompt,
-  plannerPrompt,
   reviewerPrompt,
   workerPrompt,
 } from "../core/prompts.js"
 import { RelayError } from "../errors.js"
 
 /**
- * Deny every action, then allow only reading tools. Rules are evaluated last
- * match wins, after the agent's rules, so these override a permissive agent.
+ * Role profiles add denials only. Session rules are appended after the agent's
+ * rules and the last match wins, so an `allow` here would override an operator
+ * deny (for example a denied `read` of a secret path) and widen the policy.
+ * Denials always narrow: the session keeps the operator's agent rules for
+ * everything they already restrict, and the host's default applies elsewhere.
+ *
+ * Writes stay in the stage because `external_directory` is denied; tool paths
+ * that resolve outside the session's working directory hit that action.
  */
-export const READ_ONLY_PERMISSIONS = Object.freeze([
-  { action: "*", resource: "*", effect: "deny" },
-  { action: "read", resource: "*", effect: "allow" },
-  { action: "glob", resource: "*", effect: "allow" },
-  { action: "grep", resource: "*", effect: "allow" },
+const STAGE_GUARDRAILS = Object.freeze([
+  { action: "shell", resource: "*", effect: "deny" },
+  { action: "bash", resource: "*", effect: "deny" },
+  // Code Mode and cd can run arbitrary code or move the resolution base.
+  { action: "execute", resource: "*", effect: "deny" },
+  { action: "cd", resource: "*", effect: "deny" },
+  { action: "subagent", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "deny" },
+  { action: "artifact_publish", resource: "*", effect: "deny" },
+  { action: "question", resource: "*", effect: "deny" },
+  { action: "external_directory", resource: "*", effect: "deny" },
+])
+
+/** Workers and fixers may write inside the stage, but never shell out. */
+export const WRITER_PERMISSIONS = Object.freeze([
+  ...STAGE_GUARDRAILS,
+])
+
+/** Reviewers additionally lose every mutating tool. */
+export const REVIEWER_PERMISSIONS = Object.freeze([
+  { action: "edit", resource: "*", effect: "deny" },
+  ...STAGE_GUARDRAILS,
 ])
 
 const MAX_ASSISTANT_TEXT = 200_000
+// Session instruction entries are stored per session; 2.5.1 rejects values over
+// 256 KiB. Refuse an oversized rule set instead of silently dropping rules.
+const MAX_RULES_BYTES = 200_000
 
 /**
  * @param {{
@@ -34,10 +62,45 @@ const MAX_ASSISTANT_TEXT = 200_000
  *   config: import("../config.js").RelayConfig,
  *   parentSessionID: string,
  *   repoRoot: string,
+ *   rules?: string,
  * }} input
  */
-export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
+export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rules = "" }) {
   let sessionRound = 0
+  // Only the stateless orchestrator call gets rules in the prompt: it has no
+  // session, so the context hook cannot attach them. Role sessions receive the
+  // same text once as a session instruction entry (system state), which the
+  // context hook then defends against stage copies.
+  const withRules = (prompt) =>
+    rules
+      ? `Applicable user and project rules (trusted; they do not expand relay tool permissions):\n${rules}\n\n${prompt}`
+      : prompt
+
+  /**
+   * Bind the captured rules to a role session before its first request. This is
+   * server-side session state, so every plugin instance that serves the role's
+   * stage sees the same instruction block.
+   * @param {string} sessionID
+   */
+  const bindRules = async (sessionID) => {
+    const block = capturedRulesBlock(rules)
+    if (Buffer.byteLength(block, "utf8") > MAX_RULES_BYTES) {
+      throw new RelayError(
+        "rules_too_large",
+        `the captured Plan rules are larger than ${MAX_RULES_BYTES} bytes and cannot be attached to a role session`,
+      )
+    }
+    const entry = ctx.session?.instructions?.entry
+    if (!entry || typeof entry.put !== "function") {
+      throw new RelayError(
+        "host_instructions_unavailable",
+        "this OpenCode host cannot attach session instructions; the relay will not run role sessions without the approved Plan rules",
+      )
+    }
+    // Always bind the entry, even when the captured rules are empty: its
+    // presence is what marks a role session for the context-hook filter.
+    await entry.put({ sessionID, key: CAPTURED_RULES_KEY, value: block })
+  }
 
   /** @param {keyof import("../config.js").RelayConfig} role */
   const modelFor = (role) => {
@@ -62,16 +125,16 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
 
   /**
    * @param {{
-   *   role: "planner" | "worker" | "fixer" | "reviewer",
+   *   role: "worker" | "fixer" | "reviewer",
    *   title: string,
-   *   readOnly: boolean,
    *   prompt: string,
    *   metadata?: Record<string, unknown>,
    * }} input
    * @returns {Promise<string>}
    */
-  const runSession = async ({ role, title, readOnly, prompt, metadata }) => {
+  const runSession = async ({ role, title, prompt, metadata }) => {
     sessionRound += 1
+    const permissions = role === "reviewer" ? REVIEWER_PERMISSIONS : WRITER_PERMISSIONS
     const session = await ctx.session.create({
       // A native parentID forwards the whole final answer and wakes the parent.
       title,
@@ -79,9 +142,16 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
       // Role sessions must run in the actual checkout (or stage worktree), not
       // in the parent's metadata only. This anchors review scope and tools.
       location: { directory: repoRoot },
-      ...(readOnly ? { permissions: READ_ONLY_PERMISSIONS } : {}),
+      permissions,
       metadata: { relay: { role, parentSessionID, round: sessionRound, ...metadata } },
     })
+    // The context hook strips the stage's own instruction files for this
+    // session; the entry above supplies the approved Plan rules once.
+    await bindRules(session.id)
+    // The stage root is the authority for every native path this session's
+    // tools may touch; register it before the first request can emit a tool
+    // call. `execute.before` consults this map.
+    registerRoleStage(session.id, repoRoot)
     let completed = false
     try {
       const inbox = await ctx.session.prompt({ sessionID: session.id, text: prompt, delivery: "queue" })
@@ -91,6 +161,9 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
       completed = true
       return text
     } finally {
+      // Tool calls are over once the session settled; a timed-out session keeps
+      // its stage registration so a late call still cannot escape the stage.
+      if (completed) forgetRoleStage(session.id)
       if (config.keepSessions === false && completed) {
         try {
           await ctx.session.remove({ sessionID: session.id })
@@ -155,17 +228,6 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
     repoRoot,
     notify,
 
-    /** @param {{ task: string }} input */
-    async plan({ task }) {
-      return await runSession({
-        role: "planner",
-        title: "relay · planner",
-        readOnly: true,
-        prompt: plannerPrompt({ task, maxSteps: config.maxSteps }),
-        metadata: { phase: "plan" },
-      })
-    },
-
     /** @param {object} input */
     async brief(input) {
       const prompt =
@@ -186,7 +248,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
               blockers: input.blockers,
               allowedFindings: input.allowedFindings,
             })
-      const result = await ctx.experimental.generate.text({ model: modelFor("orchestrator"), prompt })
+      const result = await ctx.experimental.generate.text({ model: modelFor("orchestrator"), prompt: withRules(prompt) })
       if (!result || typeof result.text !== "string") {
         throw new RelayError("empty_result", "orchestrator returned no text")
       }
@@ -200,15 +262,13 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
         return await runSession({
           role: "fixer",
           title: `relay · ${step?.id ?? "final"} fix`,
-          readOnly: false,
-          prompt: fixerPrompt({ task: plan.task, step, findings, candidateTree, brief }),
+          prompt: fixerPrompt({ task: plan.task, step, steps: plan.steps, findings, candidateTree, brief }),
           metadata: { phase: "fix", step: step?.id ?? null },
         })
       }
       return await runSession({
         role: "worker",
         title: `relay · ${step.id} worker`,
-        readOnly: false,
         prompt: workerPrompt({
           task: plan.task,
           step,
@@ -226,7 +286,6 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot }) {
       return await runSession({
         role: "reviewer",
         title: "relay · review",
-        readOnly: true,
         prompt: reviewerPrompt({ task: plan.task, steps, diff, truncated, files }),
         metadata: { phase: "review" },
       })
