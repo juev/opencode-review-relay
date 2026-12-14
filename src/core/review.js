@@ -95,7 +95,7 @@ export function blockingFindings(review) {
  */
 export function advisoryFindings(review) {
   if (!review) return []
-  return review.findings.filter((finding) => ADVISORY_SEVERITIES.includes(finding.severity))
+  return review.findings.filter(({ severity }) => severity !== "nit" && ADVISORY_SEVERITIES.includes(severity))
 }
 
 // Validate each verdict before merging so a second reviewer cannot mask an

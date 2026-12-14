@@ -11,6 +11,8 @@ test("review severity separates blocking defects from advisory polish", () => {
         { severity: "minor", summary: "naming could be clearer", file: "a.js" },
         { severity: "nit", summary: "extra blank line" },
         { summary: "the flag is ignored", instruction: "parse it" },
+        { severity: "medium", summary: "add coverage" },
+        { severity: "low", summary: "clarify docs" },
       ],
     }),
   )
@@ -20,7 +22,7 @@ test("review severity separates blocking defects from advisory polish", () => {
   )
   assert.deepEqual(
     advisoryFindings(review).map((finding) => finding.id),
-    ["F1", "F2"],
+    ["F1", "F4", "F5"],
   )
 })
 
@@ -36,6 +38,8 @@ test("approve may carry advisory findings only", () => {
   )
   assert.equal(review.verdict, "approve")
   assert.equal(review.findings.length, 2)
+  assert.equal(review.findings[1].severity, "nit")
+  assert.deepEqual(advisoryFindings(review), [review.findings[0]])
 
   assert.throws(
     () => parseReview(JSON.stringify({ verdict: "approve", findings: [{ severity: "blocking", summary: "broken" }] })),
