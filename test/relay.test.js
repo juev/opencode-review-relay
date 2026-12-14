@@ -136,8 +136,8 @@ test("advisory findings are preserved but do not trigger a fix or block", async 
   assert.deepEqual(workCalls, ["step"])
   assert.equal(result.fixRounds, 0)
   assert.equal(result.candidateTree, "tree1")
-  assert.deepEqual(result.advisories.map((finding) => finding.severity), ["minor", "nit"])
-  assert.equal(result.receipts[0].advisories, 2)
+  assert.deepEqual(result.advisories.map((finding) => finding.severity), ["minor"])
+  assert.equal(result.receipts[0].advisories, 1)
   assert.equal(result.receipts[0].blocking, 0)
 })
 
@@ -176,7 +176,8 @@ test("a blocking finding triggers one bounded fix and a new review", async () =>
   assert.equal(reviewCount, 4)
   assert.equal(result.fixRounds, 1)
   assert.equal(result.steps[0].fixes, 1)
-  assert.deepEqual(result.advisories.map((finding) => finding.severity), ["nit"])
+  assert.deepEqual(result.advisories, [])
+  assert.equal(result.receipts[0].advisories, 0)
 
   assert.equal(fixInput.findings[0].id, "F1")
   assert.match(fixInput.findings[0].instruction, /parse it/)

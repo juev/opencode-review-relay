@@ -256,7 +256,7 @@ export function approvalMessages(result) {
     `candidate tree ${tree}; checks passed; reviewer approved with no blocking findings.`,
   ].join("\n")]
   // Keep step evidence tied to the snapshot on which it was observed.
-  const advisories = result.advisories.filter((finding) => finding.severity !== "nit")
+  const { advisories } = result
   for (let offset = 0; offset < advisories.length; offset += 4) {
     const lines = advisories.slice(offset, offset + 4).map((finding) => {
       const where = finding.file ? ` (${oneLine(finding.file, 80)})` : ""

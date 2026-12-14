@@ -87,12 +87,12 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
   const applyReceipt = await workspace.apply(combined.candidateTree)
   if (applyReceipt.changed) await note(`relay: staged reviewed changes; HEAD remains ${applyReceipt.commit}`)
   else note(`relay: no changes to apply; HEAD remains ${applyReceipt.commit}`)
-  const advisories = combined.advisories.filter((finding) => finding.severity !== "nit")
+  const advisories = [...combined.advisories]
   const seen = new Set(advisories.map(({ file, summary }) => JSON.stringify([file, summary])))
   for (const [step, result] of done) {
     for (const finding of result.advisories) {
       const key = JSON.stringify([finding.file, finding.summary])
-      if (finding.severity !== "nit" && !seen.has(key)) {
+      if (!seen.has(key)) {
         seen.add(key)
         advisories.push({ ...finding, step, tree: result.candidateTree })
       }
