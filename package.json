@@ -11,6 +11,7 @@
     "src",
     "LICENSE",
     "README.md",
+    "docs/specs/relay-workflow.md",
     "opencode.jsonc.example"
   ],
   "engines": {

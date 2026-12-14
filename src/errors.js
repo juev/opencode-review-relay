@@ -14,16 +14,6 @@ export class RelayError extends Error {
   }
 }
 
-/** Thrown to end the run as `stopped` (orchestrator asked for a human). */
-export class RelayStop extends Error {
-  /** @param {string} reason */
-  constructor(reason) {
-    super(reason || "stopped by orchestrator")
-    this.name = "RelayStop"
-    this.reason = reason || "stopped by orchestrator"
-  }
-}
-
 /** @param {string} code @param {string} message @param {unknown} [detail] */
 export function fail(code, message, detail = undefined) {
   throw new RelayError(code, message, detail)

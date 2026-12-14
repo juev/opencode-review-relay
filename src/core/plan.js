@@ -10,7 +10,7 @@ export const MAX_SCOPE_CHARS = 4000
 export const MAX_TITLE_CHARS = 200
 export const MAX_ACCEPTANCE_CHARS = 500
 
-/** @typedef {{ id: string, title: string, scope: string, acceptance: string[], dependsOn: string[] }} PlanStep */
+/** @typedef {{ id: string, title: string, scope: string, acceptance: string[], dependsOn: string[], context?: string }} PlanStep */
 /** @typedef {{ format: string, task: string, steps: PlanStep[] }} Plan */
 
 /**
@@ -28,6 +28,7 @@ export function planHash(plan) {
       scope: step.scope,
       acceptance: step.acceptance,
       dependsOn: step.dependsOn,
+      ...(step.context !== undefined && { context: step.context }),
     })),
   }
   return createHash("sha256").update(canonicalJson(material)).digest("hex")
@@ -73,7 +74,8 @@ export function validatePlan(value, { task, maxSteps = 12 }) {
     if (rawAcceptance.length > 10) throw new TypeError(`step ${id} has more than 10 acceptance items`)
     const acceptance = rawAcceptance.map((item) => requireText(item, MAX_ACCEPTANCE_CHARS))
     if (acceptance.length === 0) throw new TypeError(`step ${id} needs acceptance criteria`)
-    return { id, title, scope, acceptance, dependsOn }
+    const context = step.context === undefined ? {} : { context: requireText(step.context, 800) }
+    return { id, title, scope, acceptance, dependsOn, ...context }
   })
 
   return { format: PLAN_FORMAT, task: boundTask, steps }
@@ -96,7 +98,7 @@ export function parsePlan(text, options) {
 }
 
 export function nativePlanInstructions(maxSteps) {
-  return `Plan normally and keep the discussion read-only. When presenting a complete plan ready for the user to execute, include the following exact fenced format at the very end of your response (no other relay-plan fence). Use 1–${maxSteps} ordered steps, concrete scope and observable acceptance criteria. List earlier step IDs in dependsOn. Use [] only for independently writable steps; if unsure, depend on the preceding step. Do not include commit, push, publish or other external side effects as steps. Do not output the block when still asking the user questions.\n\n\`\`\`relay-plan\n{"steps":[{"id":"S1","title":"…","scope":"…","acceptance":["…"],"dependsOn":[]}]}\n\`\`\``
+  return `Plan normally and keep the discussion read-only. When presenting a complete plan ready for the user to execute, include the following exact fenced format at the very end of your response (no other relay-plan fence). Use 1–${maxSteps} ordered steps, concrete scope and observable acceptance criteria. List earlier step IDs in dependsOn. Use [] only for independently writable steps; if unsure, depend on the preceding step. Optionally add a context string per step (up to 800 characters) for verified symbols, contracts or invariants. Omit logs and code dumps. Do not include commit, push, publish or other external side effects as steps. Do not output the block when still asking the user questions.\n\n\`\`\`relay-plan\n{"steps":[{"id":"S1","title":"…","scope":"…","acceptance":["…"],"dependsOn":[]}]}\n\`\`\``
 }
 
 export function parseNativePlan(text, options) {

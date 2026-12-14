@@ -53,7 +53,6 @@ function fixture({ conflict = false, failCheck = false, stale = false, dirty = f
     stats: () => ({ peak, applied, verifies, checks, integrated }),
     createHost(root) {
       return {
-        async brief() { return JSON.stringify({ action: "proceed", objective: "do work", approach: ["edit"], guardrails: ["stay in scope"], verification: ["check output"] }) },
         async work({ step, kind, candidateTree }) {
           const stage = stages.get(root)
           assert.equal(stage.current, candidateTree)
@@ -101,7 +100,7 @@ test("independent Git stages are isolated and merged before required checks and 
   assert.deepEqual(f.reviewed.map(([, steps, diff]) => [steps, diff]), [
     [["S1"], "base -> baseS1"], [["S2"], "base -> baseS2"],
     [["S3"], "baseS1S2 -> baseS1S2S3"], [["S1", "S2", "S3"], "base -> baseS1S2S3"],
-  ])
+  ].flatMap((entry, index) => index < 3 ? [entry, entry] : [entry]))
   assert.deepEqual(f.stats(), { peak: 2, applied: "baseS1S2S3", verifies: 1, checks: 1, integrated: 1 })
   assert.equal(result.applyReceipt.commit, commit)
   assert.ok(notes.some((text) => text.includes(commit)))
@@ -113,6 +112,84 @@ test("unverified source stops before stage or agent dispatch", async () => {
   await assert.rejects(runWorkspaceRelay({ ...f, plan, config, createHost: () => assert.fail("dispatched host") }), /not clean/)
   assert.equal(f.stages.size, 0)
   assert.equal(f.stats().applied, undefined)
+})
+
+test("plan research is hash-bound and reaches only its own step and direct dependents", async () => {
+  const f = fixture()
+  const parsed = parseNativePlan(fenced([{ ...steps[0], context: "symbol at a:42" }, ...steps.slice(1)]), { task: "test" })
+  assert.notEqual(planHash(parsed), planHash(parseNativePlan(fenced(steps), { task: "test" })))
+  assert.throws(() => parseNativePlan(fenced([{ ...steps[0], context: "a".repeat(801) }]), { task: "test" }), /800/)
+  const observed = {}
+  await runWorkspaceRelay({ ...f, plan: parsed, config, createHost(root) {
+    const host = f.createHost(root)
+    return { ...host, work(input) {
+      observed[input.step.id] = input.step.context
+      return host.work(input)
+    } }
+  } })
+  assert.deepEqual(observed, { S1: "symbol at a:42", S2: undefined, S3: "S1: symbol at a:42" })
+})
+
+test("step checks include generated changes, repair failures and rerun before final verification", async () => {
+  const f = fixture()
+  const calls = []
+  const specs = (name) => [{ name, command: "true" }]
+  const options = { ...config, prepare: specs("setup"), generate: specs("generate"),
+    stepChecks: specs("step"), checks: specs("final") }
+  const result = await runWorkspaceRelay({ ...f, plan: { ...plan, steps: steps.slice(0, 1) }, config: options, createHost(root) {
+    const host = f.createHost(root)
+    const stage = f.stages.get(root)
+    host.env.checks = async ([{ name }]) => {
+      calls.push(name)
+      if (name === "generate") stage.current += "G"
+      return [{ name, ok: name !== "step" || stage.current.includes("F") }]
+    }
+    return host
+  } })
+  assert.equal(result.candidateTree, "baseS1GFG")
+  assert.deepEqual(calls, ["setup", "generate", "step", "generate", "step", "setup", "final"])
+  assert.equal(f.reviewed[0][2], "base -> baseS1G")
+  assert.equal(result.fixRounds, 1)
+})
+
+test("a missing or malformed reviewer verdict stops delivery after all siblings settle", async () => {
+  for (const thrown of [true, false]) {
+    const f = fixture()
+    let completed = false
+    await assert.rejects(runWorkspaceRelay({ ...f, plan: { ...plan, steps: steps.slice(0, 1) }, config,
+      createHost(root) {
+        return { ...f.createHost(root), async review({ focus }) {
+          if (focus === "requirements") {
+            if (thrown) throw new Error("review interrupted")
+            return "invalid"
+          }
+          await wait(10)
+          assert.equal(f.stages.get(root).disposed, false)
+          completed = true
+          return '{"verdict":"approve"}'
+        } }
+      },
+    }), /review interrupted|reviewer result rejected/)
+    assert.ok(completed)
+    assert.equal(f.stats().applied, undefined)
+  }
+})
+
+test("setup edits, generator failure and changes made during a check block delivery", async () => {
+  for (const phase of ["prepare", "generate", "stepChecks"]) {
+    const f = fixture()
+    const options = { ...config, [phase]: [{ name: phase, command: "true" }] }
+    await assert.rejects(runWorkspaceRelay({ ...f, plan, config: options, createHost(root) {
+      const host = f.createHost(root)
+      host.env.checks = async () => {
+        f.stages.get(root).current += "unexpected"
+        return [{ name: phase, ok: phase !== "generate" }]
+      }
+      return host
+    } }), /approved baseline|generate|while checks were running/)
+    assert.equal(f.stats().applied, undefined)
+    assert.ok([...f.stages.values()].every(({ disposed }) => disposed))
+  }
 })
 
 test("conflict, stale source, and failing final checks never apply a candidate", async () => {

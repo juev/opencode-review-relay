@@ -1,21 +1,27 @@
 /** Operator-configured checks. Sequential, bounded, never trusted to pass by default. */
 
-import { spawn as nodeSpawn } from "node:child_process"
+import { execFile, spawn as nodeSpawn } from "node:child_process"
+import { constants } from "node:fs"
+import { open } from "node:fs/promises"
+import { promisify } from "node:util"
+
+const exec = promisify(execFile)
 
 const MAX_CAPTURE = 64 * 1024
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000
 const DEFAULT_TAIL_CHARS = 800
 
 /**
- * @typedef {{ name: string, command: string, timeoutMs?: number }} CheckSpec
+ * @typedef {{ name: string, command: string, timeoutMs?: number, kind?:string }} CheckSpec
  * @typedef {{ name: string, ok: boolean, exitCode: number | null, signal: string | null,
- *   durationMs: number, timedOut: boolean, tail: string, spawnError?: string }} CheckResult
+ *   durationMs: number, timedOut: boolean, tail: string, spawnError?: string, logPath?:string }} CheckResult
  */
 
 /**
  * @param {{
  *   root: string,
  *   checks: CheckSpec[],
+ *   checkLog?: string,
  *   timeoutMs?: number,
  *   maxTailChars?: number,
  *   spawnImpl?: typeof nodeSpawn,
@@ -27,14 +33,39 @@ export async function runChecks(input) {
   const spawnImpl = input.spawnImpl ?? nodeSpawn
   const results = []
   for (const check of input.checks) {
-    results.push(await runOne(check, { ...input, spawnImpl }))
+    const options = { ...input, spawnImpl }
+    results.push(await (input.checkLog ? runLogged(check, options) : runOne(check, options)))
   }
   return results
 }
 
+// A stage has a different cwd and fingerprint. Keep the receipt on disk;
+// never overwrite the parent's last verified check with a stage result.
+async function runLogged(check, options) {
+  const env = { ...(options.env ?? process.env) }
+  delete env.OPENCODE_SESSION_ID
+  const helper = (...args) => exec("node", [options.checkLog, ...args], { cwd: options.root, env, timeout: 30000 })
+  const { stdout } = await helper("create", "--", "/bin/sh", "-c", check.command)
+  const logPath = stdout.trim()
+  const log = await open(logPath, constants.O_RDWR | constants.O_NOFOLLOW)
+  try {
+    const result = await runOne(check, { ...options, env, fd: log.fd })
+    if (!result.ok) {
+      const { size } = await log.stat()
+      const tail = Buffer.alloc(Math.min(MAX_CAPTURE, size))
+      const { bytesRead } = await log.read(tail, 0, tail.length, size - tail.length)
+      result.tail = tail.toString("utf8", 0, bytesRead).slice(-(options.maxTailChars ?? DEFAULT_TAIL_CHARS))
+    }
+    await helper("record", check.kind ?? "check", String(result.exitCode ?? (result.timedOut ? 124 : 1)), logPath)
+    return { ...result, logPath }
+  } finally {
+    await log.close()
+  }
+}
+
 /**
  * @param {CheckSpec} check
- * @param {{ root: string, timeoutMs?: number, maxTailChars?: number, spawnImpl: typeof nodeSpawn, env?: NodeJS.ProcessEnv }} options
+ * @param {{ root: string, timeoutMs?: number, maxTailChars?: number, spawnImpl: typeof nodeSpawn, env?: NodeJS.ProcessEnv, fd?:number }} options
  * @returns {Promise<CheckResult>}
  */
 function runOne(check, options) {
@@ -88,7 +119,7 @@ function runOne(check, options) {
         shell: true,
         cwd: options.root,
         env: options.env ?? process.env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", options.fd ?? "pipe", options.fd ?? "pipe"],
         windowsHide: true,
         detached,
       })

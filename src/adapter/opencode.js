@@ -8,8 +8,6 @@ import { diffTrees, worktreeTree } from "../core/git.js"
 import { capturedRulesBlock, CAPTURED_RULES_KEY } from "./opencode-rules.js"
 import { forgetRoleStage, registerRoleStage } from "./opencode-stage.js"
 import {
-  briefFixPrompt,
-  briefStepPrompt,
   fixerPrompt,
   reviewerPrompt,
   workerPrompt,
@@ -67,15 +65,7 @@ const MAX_RULES_BYTES = 200_000
  */
 export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rules = "" }) {
   let sessionRound = 0
-  // Only the stateless orchestrator call gets rules in the prompt: it has no
-  // session, so the context hook cannot attach them. Role sessions receive the
-  // same text once as a session instruction entry (system state), which the
-  // context hook then defends against stage copies.
-  const withRules = (prompt) =>
-    rules
-      ? `Applicable user and project rules (trusted; they do not expand relay tool permissions):\n${rules}\n\n${prompt}`
-      : prompt
-
+  let author
   /**
    * Bind the captured rules to a role session before its first request. This is
    * server-side session state, so every plugin instance that serves the role's
@@ -102,9 +92,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     await entry.put({ sessionID, key: CAPTURED_RULES_KEY, value: block })
   }
 
-  /** @param {keyof import("../config.js").RelayConfig} role */
-  const modelFor = (role) => {
-    const roleConfig = config[role]
+  const modelFor = (role, roleConfig = config[role]) => {
     if (!roleConfig || typeof roleConfig !== "object" || !roleConfig.provider) {
       throw new RelayError("invalid_config", `role ${role} is not configured`)
     }
@@ -123,6 +111,15 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     }
   }
 
+  async function removeSession(session) {
+    if (config.keepSessions !== false) return
+    try {
+      await ctx.session.remove({ sessionID: session.id })
+    } catch (error) {
+      console.warn(`relay: could not remove session ${session.id}: ${error?.message ?? error}`)
+    }
+  }
+
   /**
    * @param {{
    *   role: "worker" | "fixer" | "reviewer",
@@ -133,21 +130,29 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
    * @returns {Promise<string>}
    */
   const runSession = async ({ role, title, prompt, metadata }) => {
+    const profile = config[role]
     sessionRound += 1
     const permissions = role === "reviewer" ? REVIEWER_PERMISSIONS : WRITER_PERMISSIONS
-    const session = await ctx.session.create({
+    const resume = role === "fixer" && metadata?.step && author?.step === metadata.step
+    const session = resume ? author.session : await ctx.session.create({
       // A native parentID forwards the whole final answer and wakes the parent.
       title,
-      model: modelFor(role),
+      ...(profile.agent && { agent: profile.agent }),
+      model: modelFor(role, profile),
       // Role sessions must run in the actual checkout (or stage worktree), not
       // in the parent's metadata only. This anchors review scope and tools.
       location: { directory: repoRoot },
       permissions,
       metadata: { relay: { role, parentSessionID, round: sessionRound, ...metadata } },
     })
+    if (!resume && profile.agent && session.agent !== profile.agent) {
+      await removeSession(session)
+      throw new RelayError("agent_mismatch", `OpenCode did not select ${profile.agent} for ${role}`)
+    }
     // The context hook strips the stage's own instruction files for this
     // session; the entry above supplies the approved Plan rules once.
-    await bindRules(session.id)
+    if (resume) author = undefined
+    else await bindRules(session.id)
     // The stage root is the authority for every native path this session's
     // tools may touch; register it before the first request can emit a tool
     // call. `execute.before` consults this map.
@@ -164,13 +169,9 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
       // Tool calls are over once the session settled; a timed-out session keeps
       // its stage registration so a late call still cannot escape the stage.
       if (completed) forgetRoleStage(session.id)
-      if (config.keepSessions === false && completed) {
-        try {
-          await ctx.session.remove({ sessionID: session.id })
-        } catch (error) {
-          console.warn(`relay: could not remove session ${session.id}: ${error?.message ?? error}`)
-        }
-      }
+      if (completed && role === "worker") {
+        author = { step: metadata.step, session }
+      } else if (completed) await removeSession(session)
     }
   }
 
@@ -227,42 +228,19 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     parentSessionID,
     repoRoot,
     notify,
-
-    /** @param {object} input */
-    async brief(input) {
-      const prompt =
-        input.phase === "step"
-          ? briefStepPrompt({
-              task: input.plan.task,
-              step: input.step,
-              index: input.index,
-              total: input.total,
-              receipts: input.receipts,
-              candidateTree: input.candidateTree,
-            })
-          : briefFixPrompt({
-              task: input.plan.task,
-              step: input.step,
-              receipts: input.receipts,
-              candidateTree: input.candidateTree,
-              blockers: input.blockers,
-              allowedFindings: input.allowedFindings,
-            })
-      const result = await ctx.experimental.generate.text({ model: modelFor("orchestrator"), prompt: withRules(prompt) })
-      if (!result || typeof result.text !== "string") {
-        throw new RelayError("empty_result", "orchestrator returned no text")
-      }
-      return result.text
+    async dispose() {
+      if (author) await removeSession(author.session)
+      author = undefined
     },
 
     /** @param {object} input */
-    async work({ kind, step, plan, findings, brief, candidateTree }) {
+    async work({ kind, step, plan, findings, candidateTree }) {
       if (kind === "fix") {
         if (!config.fixer) throw new RelayError("fixer_not_configured", "no fixer role is configured")
         return await runSession({
           role: "fixer",
           title: `relay · ${step?.id ?? "final"} fix`,
-          prompt: fixerPrompt({ task: plan.task, step, steps: plan.steps, findings, candidateTree, brief }),
+          prompt: fixerPrompt({ task: plan.task, step, steps: plan.steps, findings, candidateTree }),
           metadata: { phase: "fix", step: step?.id ?? null },
         })
       }
@@ -275,19 +253,18 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
           index: plan.steps.findIndex((item) => item.id === step.id) + 1,
           total: plan.steps.length,
           candidateTree,
-          brief,
         }),
         metadata: { phase: "work", step: step.id },
       })
     },
 
     /** @param {object} input */
-    async review({ plan, steps, diff, truncated, files }) {
+    async review({ plan, steps, diff, truncated, files, focus }) {
       return await runSession({
         role: "reviewer",
-        title: "relay · review",
-        prompt: reviewerPrompt({ task: plan.task, steps, diff, truncated, files }),
-        metadata: { phase: "review" },
+        title: `relay · ${focus} review`,
+        prompt: reviewerPrompt({ task: plan.task, steps, diff, truncated, files, focus }),
+        metadata: { phase: "review", focus },
       })
     },
 
@@ -303,7 +280,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
         return { tree, diff }
       },
       /** @returns {Promise<Array<{ name: string, ok: boolean, tail: string }>>} */
-      checks: async () => await runChecks({ root: repoRoot, checks: config.checks }),
+      checks: async (checks = config.checks) => await runChecks({ root: repoRoot, checks, checkLog: config.checkLog }),
     },
   }
 }

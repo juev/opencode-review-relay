@@ -110,7 +110,7 @@ for (const [kind, edit] of Object.entries(dirty)) {
   })
 }
 
-test("native fast-forward advances only the approved branch, index and files", async (t) => {
+test("staging preserves refs, stashes, hooks and ignored files", async (t) => {
   const { root, open } = await fixture(t)
   git(root, "branch", "other")
   git(root, "tag", "untouched")
@@ -141,12 +141,13 @@ test("native fast-forward advances only the approved branch, index and files", a
   const { commit, changed, candidateTree } = await workspace.apply(tree)
   assert.equal(changed, true)
   assert.equal(candidateTree, tree)
-  assert.equal(git(root, "show", "-s", "--format=%H %P %T"), `${commit} ${before.head} ${tree}`)
+  assert.equal(commit, before.head)
   assert.equal(git(root, "write-tree"), tree)
   const after = sourceState(root)
-  assert.equal(after.status, "")
+  assert.equal(git(root, "diff"), "")
+  assert.equal(after.head, before.head)
   assert.equal(after.branch, before.branch)
-  assert.equal(after.refs, before.refs.replace(`${before.branch} ${before.head}`, `${before.branch} ${commit}`))
+  assert.equal(after.refs, before.refs)
   assert.equal(git(root, "stash", "list"), stashLog)
   assert.equal(await read(gitDir, "FETCH_HEAD"), "prior fetch marker\n")
   assert.equal(await read(root, "a.txt"), "reviewed\n")
@@ -159,7 +160,7 @@ test("native fast-forward advances only the approved branch, index and files", a
   await assert.rejects(fs.access(workspace.scratch), { code: "ENOENT" })
 })
 
-test("linked source worktree advances only its own branch", async (t) => {
+test("linked source worktree stages changes only in its own index", async (t) => {
   const { root, tmpRoot, open } = await fixture(t)
   const linked = path.join(tmpRoot, "linked worktree")
   git(root, "worktree", "add", "-q", "-b", "linked", linked)
@@ -168,7 +169,8 @@ test("linked source worktree advances only its own branch", async (t) => {
   const tree = await candidate(workspace)
   const { commit } = await workspace.apply(tree)
   assert.equal(git(root, "rev-parse", "HEAD"), original)
-  assert.equal(git(linked, "rev-parse", "HEAD"), commit)
+  assert.equal(commit, original)
+  assert.equal(git(linked, "rev-parse", "HEAD"), original)
   assert.equal(git(linked, "write-tree"), tree)
   assert.equal(await read(root, "a.txt"), "one\n")
   assert.equal(await read(linked, "a.txt"), "reviewed\n")
@@ -181,7 +183,8 @@ test("the scratch candidate uses the source Git object format", async (t) => {
   const tree = await candidate(workspace)
   const { commit } = await workspace.apply(tree)
   assert.match(commit, /^[0-9a-f]{64}$/)
-  assert.equal(git(root, "show", "-s", "--format=%H %P %T"), `${commit} ${original} ${tree}`)
+  assert.equal(commit, original)
+  assert.equal(git(root, "rev-parse", "HEAD"), original)
   assert.equal(git(root, "write-tree"), tree)
 })
 
@@ -237,6 +240,55 @@ for (const collision of [true, false]) {
     assert.equal(await read(root, "ignored/secret"), "keep me\n")
   })
 }
+
+test("working-tree stages the exact reviewed tree without moving HEAD or refs", async (t) => {
+  const { root, open } = await fixture(t)
+  const workspace = await open()
+  const before = sourceState(root)
+  const tree = await candidate(workspace, async (stage) => {
+    await write(stage, "a.txt", "changed\n")
+    await fs.unlink(path.join(stage, "b.txt"))
+    await write(stage, "new", Buffer.from([0, 3, 255]))
+  })
+  const result = await workspace.apply(tree)
+  assert.equal(result.staged, true)
+  assert.equal(sourceState(root).refs, before.refs)
+  assert.equal(sourceState(root).head, before.head)
+  assert.equal(git(root, "write-tree"), tree)
+  assert.equal(git(root, "diff"), "")
+  assert.equal(await read(root, "a.txt"), "changed\n")
+  await assert.rejects(read(root, "b.txt"), { code: "ENOENT" })
+})
+
+test("working-tree rejects ignored collisions and stale edits without overwriting either", async (t) => {
+  const { root, open } = await fixture(t)
+  const workspace = await open()
+  const tree = await candidate(workspace, async (stage) => {
+    await fs.mkdir(path.join(stage, "ignored"))
+    await write(stage, "ignored/local", "replacement")
+    git(stage, "add", "-f", "ignored/local")
+  })
+  await fs.mkdir(path.join(root, "ignored"))
+  await write(root, "ignored/local", "private")
+  const before = sourceState(root)
+  await assert.rejects(workspace.apply(tree), /overwritten/i)
+  assert.equal(await read(root, "ignored/local"), "private")
+  assert.deepEqual(sourceState(root), before)
+  await write(root, "a.txt", "operator edit")
+  await assert.rejects(workspace.apply(tree), /clean/i)
+  assert.equal(await read(root, "a.txt"), "operator edit")
+})
+
+test("staging preserves an existing squash message and retains the candidate", async (t) => {
+  const { root, open } = await fixture(t)
+  const workspace = await open()
+  const tree = await candidate(workspace)
+  const before = sourceState(root)
+  await write(root, ".git/SQUASH_MSG", "prior message\n")
+  await recover(workspace, tree, /SQUASH_MSG/)
+  assert.equal(await read(root, ".git/SQUASH_MSG"), "prior message\n")
+  assert.deepEqual(sourceState(root), before)
+})
 
 test("locked index preserves the source and a recoverable candidate", async (t) => {
   const { root, open } = await fixture(t)
@@ -351,7 +403,7 @@ test("apply retains approval when a local attribute file is outside the reviewed
   assert.equal(await read(root, "a.txt"), "one\n")
 })
 
-test("fast-forward accepts ordinary merge preferences without changing the config", async (t) => {
+test("staging accepts ordinary merge preferences without changing the config", async (t) => {
   const { root, open } = await fixture(t)
   const branch = "topic/review=ready"
   git(root, "switch", "-qc", branch)
@@ -361,12 +413,13 @@ test("fast-forward accepts ordinary merge preferences without changing the confi
   const workspace = await open()
   const tree = await candidate(workspace)
   const { commit } = await workspace.apply(tree)
-  assert.equal(git(root, "show", "-s", "--format=%H %P %T"), `${commit} ${original} ${tree}`)
+  assert.equal(commit, original)
+  assert.equal(git(root, "rev-parse", "HEAD"), original)
   assert.equal(git(root, "symbolic-ref", "--short", "HEAD"), branch)
   for (const [key, value] of settings) assert.equal(git(root, "config", "--get", key), value)
 })
 
-test("fast-forward can install and remove tracked non-transforming attributes", async (t) => {
+test("staging can install and remove tracked non-transforming attributes", async (t) => {
   const { root, open } = await fixture(t)
   const attributes = "*.txt -text\n"
   await write(root, ".gitattributes", attributes)
@@ -384,7 +437,7 @@ test("fast-forward can install and remove tracked non-transforming attributes", 
   })
   await workspace.apply(tree)
   assert.equal(git(root, "write-tree"), tree)
-  assert.equal(git(root, "status", "--porcelain"), "")
+  assert.equal(git(root, "diff"), "")
   assert.equal(await read(root, "docs/.gitattributes"), attributes)
   assert.equal(await read(root, "docs/new.txt"), "new\n")
   assert.equal(await read(root, "ignored/.gitattributes"), "*.txt diff\n")
