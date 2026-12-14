@@ -982,6 +982,24 @@ export async function openWorkspace(directory, options = {}) {
     if (disposed) fail("workspace_disposed", "the workspace has already been disposed")
   }
 
+  function hasBaselineFile(file) {
+    ensureOpen()
+    const entry = baseEntries.get(file)
+    if (!entry) return false
+    if (entry.mode !== "100644" && entry.mode !== "100755") {
+      fail("checks_missing", `${file} is not a regular file. Set options.checks explicitly.`)
+    }
+    return true
+  }
+
+  async function readBaselineFile(file) {
+    if (!hasBaselineFile(file)) return undefined
+    const bytes = await gitOk(["cat-file", "blob", baseEntries.get(file).sha], {
+      env: storeEnv(store), maxBuffer: 1024 * 1024, what: `read ${file} for automatic checks`,
+    })
+    return bytes.toString("utf8")
+  }
+
   /**
    * @param {number | { maxBytes?: number }} [maxBytes]
    */
@@ -1374,6 +1392,7 @@ export async function openWorkspace(directory, options = {}) {
 
   return {
     root, git: true, baseline, scratch, stage, diff, integrate, verifySource, dispose,
+    hasBaselineFile, readBaselineFile,
     apply: (candidateTree) => withStoreLock(() => applyCandidate(candidateTree)),
   }
 }

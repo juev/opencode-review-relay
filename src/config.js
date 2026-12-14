@@ -8,7 +8,7 @@ const OPTIONAL_ROLES = ["fixer"]
 /**
  * @typedef {{ provider: string, model: string, agent?: string }} RoleModel
  * @typedef {{ worker: RoleModel, reviewer: RoleModel,
- *   fixer: RoleModel, checks: Array<{ name: string, command: string, timeoutMs?: number }>,
+ *   fixer: RoleModel, checks: Check[] | "auto",
  *   stepChecks: Check[], prepare: Check[], generate: Check[], checkLog?: string,
  *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
  * @typedef {{name:string, command:string, timeoutMs?:number, kind?:string}} Check
@@ -39,7 +39,7 @@ export function parseConfig(options) {
   // Fresh fixes inherit the worker profile unless explicitly overridden.
   const fixer = parsedRoles.fixer ?? parsedRoles.worker
 
-  const checks = parseChecks(raw.checks)
+  const checks = raw.checks === "auto" ? "auto" : parseChecks(raw.checks)
   const checkLog = raw.checkLog === undefined ? undefined : text(raw.checkLog, "checkLog", 4096)
   if (checkLog && !checkLog.startsWith("/")) throw invalid("checkLog must be an absolute path")
 
@@ -89,7 +89,7 @@ function choice(value, name, choices) {
  */
 function parseChecks(value) {
   if (!Array.isArray(value) || value.length === 0) {
-    throw invalid("options.checks must be a non-empty array; approval requires at least one operator-configured check")
+    throw invalid("expected a non-empty array of commands (only options.checks also accepts \"auto\")")
   }
   if (value.length > 20) throw invalid("options.checks has more than 20 entries")
   const seen = new Set()

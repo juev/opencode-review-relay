@@ -111,10 +111,24 @@ def scenario(mode='advisory'):
             roles['worker']['agent'] = 'author'
             roles['reviewer']['agent'] = 'inspector'
             opts['stepChecks'] = [{'name':'nonempty','command':'test -s fixture.txt'}]
-        root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,{'package':str(PLUGIN),'options':opts})
+        plugin = {'package':str(PLUGIN),'options':opts}
+        auto = mode in ('workflow', 'check')
+        root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,None if auto else plugin)
         global_rules = pathlib.Path(env['XDG_CONFIG_HOME'])/'opencode'
         global_rules.mkdir(parents=True)
         (global_rules/'AGENTS.md').write_text('GLOBAL_RELAY_RULE\n')
+        if auto or mode == 'advisory':
+            # The advisory project has no detectable tests. Its local entry must override global auto.
+            global_plugin = dict(plugin, options=dict(opts, checks='auto'))
+            (global_rules/'opencode.json').write_text(json.dumps({'plugins':[global_plugin]}))
+        if auto:
+            if workflow:
+                marker, content = 'Makefile', '.PHONY: test\ntest:\n\t' + cmd + '\n'
+            else:
+                marker, content = 'package.json', json.dumps({'scripts':{'test':cmd}})
+            (root/marker).write_text(content)
+            run('git','add',marker)
+            run('git','commit','-m','Project checks')
         if workflow:
             run('git','config','core.autocrlf','input')
             (global_rules/'agents').mkdir()

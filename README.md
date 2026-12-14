@@ -23,7 +23,7 @@ Add the npm package to `opencode.jsonc`:
 }
 ```
 
-Replace the sample model IDs and check command with ones that work in your project. At least one check is required. The optional fixer defaults to the worker model. See [the full configuration example](opencode.jsonc.example) for the other options.
+Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"auto"`. The optional fixer defaults to the worker model. See [the full configuration example](opencode.jsonc.example) for the other options.
 
 ## Run a plan
 
@@ -46,7 +46,17 @@ Use `dependsOn: []` for independent steps that write different files. Omitting t
 
 ## Checks and logs
 
-`prepare`, `generate` and `stepChecks` take the same command format as `checks`. Omit unused lists. `prepare` runs in every new worktree and may populate ignored dependencies. `generate` runs after each worker or repair, before review. Include generated files in the reviewed change. `stepChecks` run on each step. `checks` remain mandatory for the combined result. A check that changes the candidate stops the run.
+To use one configuration across projects, put the plugin entry in `~/.config/opencode/opencode.jsonc` and set `"checks": "auto"`. Relay reads tracked files at the root of the Git snapshot taken on Plan entry. The approval form shows the commands before any worker starts.
+
+| Project files | Final checks |
+| --- | --- |
+| `Makefile` with a literal `test:` rule | `make -f Makefile lint`, `make -f Makefile test`, `make -f Makefile check`, in that order. Relay skips missing `lint` and `check` rules. |
+| `go.mod` | `go test ./...` |
+| `package.json` with a non-empty `scripts.test` | `npm test`, or `npm ci --ignore-scripts && npm test` with `package-lock.json`. |
+
+Make takes precedence. Without a `test:` rule, Relay needs exactly one match: Go or npm. Otherwise it stops before approval. For custom checks, copy the plugin entry with its roles into the project's `opencode.jsonc` and replace `"auto"` with a command list. The list replaces automatic selection.
+
+`prepare`, `generate` and `stepChecks` accept command lists only. Omit unused lists. `prepare` runs in every new worktree and may populate ignored dependencies. `generate` runs after each worker or repair, before review. Include generated files in the reviewed change. `stepChecks` run on each step. `checks` remain mandatory for the combined result. A check that changes the candidate stops the run.
 
 To keep full logs, set `checkLog` to the absolute path of a trusted Node script implementing `create -- /bin/sh -c <command>` and `record <kind> <exit-code> <log-path>`. The first call creates the file and prints its path. `kind` defaults to `check`; `test`, `build` and `lint` are also supported. Relay reports log paths to the parent and sends at most the last 800 characters of failed output to the repair session. Stage receipts never replace the parent session's verification.
 

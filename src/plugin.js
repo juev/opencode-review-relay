@@ -23,6 +23,7 @@ import {
 } from "./adapter/opencode-rules.js"
 import { ROLE_STAGES, stageTargets, stageViolation } from "./adapter/opencode-stage.js"
 import { parseConfig } from "./config.js"
+import { detectChecks } from "./core/auto-checks.js"
 import { nativePlanInstructions, parseNativePlan, planHash } from "./core/plan.js"
 import { approvalMessages } from "./core/relay.js"
 import { RelayError } from "./errors.js"
@@ -1142,6 +1143,15 @@ export function createDefinition(dependencies = {}) {
             return
           }
 
+          let checks = config.checks
+          if (checks === "auto") {
+            try {
+              checks = await detectChecks(state.workspace)
+            } catch (error) {
+              await notify(ctx, state.sessionID, errorLine(error))
+              return
+            }
+          }
           let form
           try {
             form = await ctx.session.form.create({
@@ -1164,6 +1174,7 @@ export function createDefinition(dependencies = {}) {
                   title: `Execute ${selected.plan.steps.length} approved step(s)`,
                   description:
                     `Plan ${selected.planHash.slice(0, 12)} on baseline tree ${state.baseline.slice(0, 12)}. ` +
+                    (config.checks === "auto" ? `Checks: ${checks.map(({ command }) => command).join(", ")}. ` : "") +
                     "After review and checks, Relay stages the changes without moving HEAD. Build then resumes under your project rules.",
                   type: "string",
                   required: true,
@@ -1186,6 +1197,7 @@ export function createDefinition(dependencies = {}) {
 
           state.pending = {
             formID: form.id,
+            checks,
             entryID: selected.entryID,
             messageID: selected.messageID,
             text: selected.text,
@@ -1446,14 +1458,15 @@ export function createDefinition(dependencies = {}) {
             state.sessionID,
             `relay: run started — ${pending.plan.steps.length} step(s), baseline tree ${pending.baseline.slice(0, 12)}`,
           )
+          const runConfig = { ...config, checks: pending.checks }
           const result = await runWorkspaceRelay({
             workspace,
             plan: pending.plan,
-            config,
+            config: runConfig,
             createHost: (root) =>
               createOpencodeHost({
                 ctx,
-                config,
+                config: runConfig,
                 parentSessionID: state.sessionID,
                 repoRoot: root,
                 rules: pending.rules,

@@ -5,6 +5,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { openWorkspace } from "../src/core/workspace.js"
+import { detectChecks } from "../src/core/auto-checks.js"
 
 Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
 const git = (root, ...args) => execFileSync("git", ["-C", root, "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
@@ -67,6 +68,20 @@ async function recover(workspace, tree, claim, parent) {
   if (parent) assert.equal(scratchGit("rev-parse", `${commit}^`), parent)
   return commit
 }
+
+test("automatic checks read committed blobs, not ignored files, later edits or symlinks", async (t) => {
+  const f = await fixture(t)
+  await write(f.root, ".gitignore", "Makefile\n")
+  await write(f.root, "Makefile", "test:\n\tfalse\n")
+  await write(f.root, "package.json", '{"scripts":{"test":"node --test"}}')
+  await fs.symlink("a.txt", path.join(f.root, "package-lock.json"))
+  git(f.root, "add", ".gitignore", "package.json", "package-lock.json")
+  git(f.root, "commit", "-qm", "npm project")
+  const workspace = await f.open()
+  await write(f.root, "package.json", "{}")
+  await fs.unlink(path.join(f.root, "package-lock.json"))
+  await assert.rejects(detectChecks(workspace), /package-lock.json is not a regular file/)
+})
 
 test("Plan entry requires a Git worktree with an attached branch and a commit", async (t) => {
   const plain = await fixture(t, false)
