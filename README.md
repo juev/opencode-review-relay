@@ -52,7 +52,11 @@ To keep full logs, set `checkLog` to the absolute path of a trusted Node script 
 
 ## Workspace limits
 
-Stages do not contain ignored files such as local dependencies and caches. Make sure your checks can run from a fresh checkout. Submodules and nested repositories are unsupported. The relay refuses automatic apply where Git could discard ACLs, extended attributes, or other protected metadata.
+Stages do not contain ignored files such as local dependencies and caches. Make sure your checks can run from a fresh checkout. Submodules and nested repositories are unsupported.
+
+Relay accepts `core.autocrlf` unset, `false` or `input`. With `input`, Git can report a clean checkout even when a file uses CRLF on disk and LF in the index. Relay compares the raw bytes and stops if they differ.
+
+Relay refuses to stage changes that could discard ACLs, extended attributes or other protected metadata. On macOS, it allows `com.apple.provenance` as the only extended attribute on a file, directory or symlink. Git may replace or drop that tag when it replaces the file.
 
 Worktrees are not a sandbox. Check commands run with the OpenCode server user's access. Use the relay with repositories and checks you trust.
 

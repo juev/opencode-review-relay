@@ -116,6 +116,7 @@ def scenario(mode='advisory'):
         global_rules.mkdir(parents=True)
         (global_rules/'AGENTS.md').write_text('GLOBAL_RELAY_RULE\n')
         if workflow:
+            run('git','config','core.autocrlf','input')
             (global_rules/'agents').mkdir()
             for name, marker in [('author','PROFILE_AUTHOR'),('inspector','PROFILE_REVIEW')]:
                 (global_rules/'agents'/f'{name}.md').write_text(f'---\nmode: all\ndescription: Fixture {name}\n---\n{marker}\n')

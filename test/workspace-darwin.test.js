@@ -43,7 +43,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 `, script, "/", "/absolute path"), "unknown\nunknown\n")
 })
 
-test("Darwin permits only the system provenance tag on scratch directories", () => {
+test("Darwin accepts the provenance tag alone on files, directories and symlinks", () => {
   expectOutput(python("-c", `
 import ctypes as c, errno, os, runpy, stat, sys, types
 helper = runpy.run_path(sys.argv[1])
@@ -71,16 +71,17 @@ def listxattr(fd, buf, size, options):
 abi.listxattr = listxattr
 os.fpathconf = lambda *args: 1
 provenance = b'com.apple.provenance\\0'
-for names, scratch, leftover, acl, expected in (
-    (b'', False, errno.EINVAL, 0, 'plain'),
-    (provenance, False, 0, 0, 'special'),
-    (provenance, True, 0, 0, 'plain'),
-    (provenance + b'user.attribute\\0', True, 0, 0, 'special'),
-    (b'user.different.xattr\\0', True, 0, 0, 'special'),
-    (provenance, True, 0, 1, 'special'),
-    (provenance, True, errno.ENOMEM, 0, 'unknown'),
-):
-    assert abi.access(7, info, scratch) == expected, (names, scratch, leftover, acl, expected)
+for kind in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+    info.st_mode = kind | 0o700
+    for names, leftover, acl, expected in (
+        (b'', errno.EINVAL, 0, 'plain'),
+        (provenance, 0, 0, 'plain'),
+        (provenance + b'user.attribute\\0', 0, 0, 'special'),
+        (b'user.different.xattr\\0', 0, 0, 'special'),
+        (provenance, 0, 1, 'special'),
+        (provenance, errno.ENOMEM, 0, 'unknown'),
+    ):
+        assert abi.access(7, info) == expected, (kind, names, leftover, acl, expected)
 `, script), "")
 })
 
@@ -97,7 +98,7 @@ with tempfile.TemporaryDirectory() as tmp:
     link = root / 'link'
     link.symlink_to(real, target_is_directory=True)
     class ABI:
-        def access(self, fd, info, scratch):
+        def access(self, fd, info):
             assert os.fstat(fd) == info == file.stat()
             return 'plain'
     assert helper['probe'](ABI(), str(file)) == 'plain'

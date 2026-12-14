@@ -1,13 +1,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
 import { insideStage, registerRoleStage, resolveForStage, stageViolation, ROLE_STAGES } from "../src/adapter/opencode-stage.js"
 
 async function fixture(t) {
-  const base = await mkdtemp(path.join(os.tmpdir(), "relay-stage-"))
+  const base = await mkdtemp(path.join(await realpath(os.tmpdir()), "relay-stage-"))
   t.after(async () => await rm(base, { recursive: true, force: true }))
   const stage = path.join(base, "stage")
   const outside = path.join(base, "outside")

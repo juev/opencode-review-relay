@@ -84,13 +84,13 @@ for file in sys.argv[1:]:
         print('unknown')
 `
 
-async function assertPlainMetadata(paths, { scratch = false } = {}) {
+async function assertPlainMetadata(paths) {
   // Bounded argv and output; one process per batch rather than per path.
   for (let start = 0; start < paths.length; start += 64) {
     const batch = paths.slice(start, start + 64)
     let result
     try {
-      const probe = DARWIN ? [DARWIN_HELPER, ...(scratch ? ["--scratch"] : [])] : ["-c", METADATA_PROBE]
+      const probe = DARWIN ? [DARWIN_HELPER] : ["-c", METADATA_PROBE]
       result = await runFile("python3", ["-I", "-S", ...probe, ...batch], {
         cwd: "/", timeout: 10_000, maxBuffer: 16_384,
       })
@@ -741,8 +741,13 @@ async function assertSourceReady(root, gitDir) {
   if (attributeTree.code !== 1) fail("unsupported_source", "Unsupported attr.tree setting: Relay requires the live Git attribute view; unset it before reopening Plan")
   for (const [key, wanted] of [["core.sparseCheckout", "false"], ["core.autocrlf", "false"],
     ["core.symlinks", "true"], ["core.ignoreStat", "false"], ["core.sharedRepository", "false"]]) {
-    const setting = await runGit(["-C", root, "config", "--bool", "--get", key], { env })
-    if (setting.code !== 1 && (setting.code !== 0 || setting.stdout.toString().trim() !== wanted)) {
+    // input converts on add, not checkout. assertSourceTree still checks raw bytes.
+    const type = key === "core.autocrlf" ? "--type=bool-or-str" : "--bool"
+    const setting = await runGit(["-C", root, "config", type, "--get", key], { env })
+    if (setting.code === 1) continue
+    const value = setting.stdout.toString().replace(/\n$/, "").toLowerCase()
+    const inputOnly = key === "core.autocrlf" && value === "input"
+    if (setting.code !== 0 || (value !== wanted && !inputOnly)) {
       fail("unsupported_source", `Relay cannot verify this ${key} setting; use a full checkout without checkout transformations`)
     }
   }
@@ -935,7 +940,7 @@ export async function openWorkspace(directory, options = {}) {
   let baseEntries
   try {
     // mkdtemp's 0700 alone does not prove an APFS directory has no inherited ACL.
-    if (DARWIN) await assertPlainMetadata([scratch], { scratch: true })
+    if (DARWIN) await assertPlainMetadata([scratch])
     await fs.mkdir(store.tmpDir)
     await gitOk(["init", "--quiet", "--bare", `--object-format=${store.objectFormat}`, store.gitDir])
     for (const [key, value] of [["core.autocrlf", "false"], ["core.fileMode", "true"], ["core.symlinks", "true"],

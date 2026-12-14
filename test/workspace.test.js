@@ -372,6 +372,41 @@ test("raw tracked mode must agree with HEAD even if Git status ignores it", asyn
   await assert.rejects(f.open, /raw|mode/i)
 })
 
+test("core.autocrlf=input stages the exact reviewed bytes without changing Git config", async (t) => {
+  const { root, open } = await fixture(t)
+  git(root, "config", "core.autocrlf", "input")
+  const head = git(root, "rev-parse", "HEAD")
+  const workspace = await open()
+  const tree = await candidate(workspace, (stage) => write(stage, "a.txt", "reviewed\r\n"))
+  await workspace.apply(tree)
+  assert.equal(git(root, "rev-parse", "HEAD"), head)
+  assert.equal(git(root, "config", "--get", "core.autocrlf"), "input")
+  assert.equal(git(root, "write-tree"), tree)
+  assert.equal(await read(root, "a.txt"), "reviewed\r\n")
+})
+
+test("core.autocrlf=input cannot hide CRLF bytes behind a clean status", async (t) => {
+  const { root, open } = await fixture(t)
+  git(root, "config", "core.autocrlf", "input")
+  await write(root, "a.txt", "one\r\n")
+  git(root, "add", "a.txt")
+  assert.equal(git(root, "status", "--porcelain"), "")
+  await assert.rejects(open, /raw working-tree bytes/)
+  assert.equal(await read(root, "a.txt"), "one\r\n")
+})
+
+test("apply rechecks core.autocrlf and refuses checkout conversion", async (t) => {
+  const { root, open } = await fixture(t)
+  git(root, "config", "core.autocrlf", "input")
+  const workspace = await open()
+  const tree = await candidate(workspace)
+  git(root, "config", "core.autocrlf", "true")
+  const before = sourceState(root)
+  await recover(workspace, tree, /core\.autocrlf/)
+  assert.deepEqual(sourceState(root), before)
+  assert.equal(await read(root, "a.txt"), "one\n")
+})
+
 test("source filters are refused without running them", async (t) => {
   const f = await fixture(t)
   git(f.root, "config", "filter.test.clean", "touch filter-ran; cat")
