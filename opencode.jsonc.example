@@ -12,17 +12,17 @@
       "package": "opencode-review-relay",
       "options": {
         "roles": {
-          // Tool-free model that writes structured guidance briefs.
-          "orchestrator": { "provider": "sol", "model": "sol-1" },
+          // Add "agent": "<profile-id>" to select a global OpenCode profile.
           "worker": { "provider": "flash", "model": "flash-2" },
-          // Optional. Defaults to the worker's model. Fixes still run in a
-          // separate fresh session with only the selected blockers.
+          // Optional. Fresh fixes inherit the worker profile if omitted.
           "fixer": { "provider": "flash", "model": "flash-2-fix" },
           "reviewer": { "provider": "sol", "model": "sol-1" }
         },
-        "checks": [
-          { "name": "unit", "command": "npm ci && npm test", "timeoutMs": 600000 }
-        ],
+        "prepare": [{ "name": "dependencies", "command": "npm ci" }],
+        // "generate": [{ "name": "generate", "command": "npm run generate" }],
+        // "stepChecks": [{ "name": "lint", "kind": "lint", "command": "npm run lint" }],
+        // "checkLog": "/absolute/path/to/check-log.mjs",
+        "checks": [{ "name": "unit", "kind": "test", "command": "npm test", "timeoutMs": 600000 }],
         "maxFixRounds": 3,
         "maxDiffBytes": 120000,
         "maxSteps": 12,

@@ -2,14 +2,16 @@
 
 import { RelayError } from "./errors.js"
 
-const ROLES = ["orchestrator", "worker", "reviewer"]
+const ROLES = ["worker", "reviewer"]
 const OPTIONAL_ROLES = ["fixer"]
 
 /**
- * @typedef {{ provider: string, model: string }} RoleModel
- * @typedef {{ orchestrator: RoleModel, worker: RoleModel, reviewer: RoleModel,
+ * @typedef {{ provider: string, model: string, agent?: string }} RoleModel
+ * @typedef {{ worker: RoleModel, reviewer: RoleModel,
  *   fixer: RoleModel, checks: Array<{ name: string, command: string, timeoutMs?: number }>,
+ *   stepChecks: Check[], prepare: Check[], generate: Check[], checkLog?: string,
  *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
+ * @typedef {{name:string, command:string, timeoutMs?:number, kind?:string}} Check
  */
 
 /**
@@ -29,22 +31,26 @@ export function parseConfig(options) {
 
   /** @type {Record<string, RoleModel>} */
   const parsedRoles = {}
-  for (const role of ROLES) parsedRoles[role] = parseRole(role, roles[role], true)
+  for (const role of ROLES) parsedRoles[role] = parseRole(role, roles[role])
   for (const role of OPTIONAL_ROLES) {
-    if (roles[role] !== undefined && roles[role] !== null) parsedRoles[role] = parseRole(role, roles[role], true)
+    if (roles[role] !== undefined && roles[role] !== null) parsedRoles[role] = parseRole(role, roles[role])
   }
 
-  // Independence comes from a separate role and a fresh session, not from a
-  // different model. The fixer falls back to the worker model when omitted.
+  // Fresh fixes inherit the worker profile unless explicitly overridden.
   const fixer = parsedRoles.fixer ?? parsedRoles.worker
 
   const checks = parseChecks(raw.checks)
+  const checkLog = raw.checkLog === undefined ? undefined : text(raw.checkLog, "checkLog", 4096)
+  if (checkLog && !checkLog.startsWith("/")) throw invalid("checkLog must be an absolute path")
 
   return {
-    orchestrator: parsedRoles.orchestrator,
     worker: parsedRoles.worker,
     reviewer: parsedRoles.reviewer,
     fixer,
+    checkLog,
+    prepare: raw.prepare === undefined ? [] : parseChecks(raw.prepare),
+    generate: raw.generate === undefined ? [] : parseChecks(raw.generate),
+    stepChecks: raw.stepChecks === undefined ? [] : parseChecks(raw.stepChecks),
     checks,
     maxFixRounds: intOption(raw.maxFixRounds, "maxFixRounds", 3, 0, 10),
     maxDiffBytes: intOption(raw.maxDiffBytes, "maxDiffBytes", 120_000, 4_000, 2_000_000),
@@ -58,24 +64,28 @@ export function parseConfig(options) {
 /**
  * @param {string} role
  * @param {unknown} value
- * @param {boolean} required
  * @returns {RoleModel}
  */
-function parseRole(role, value, required) {
+function parseRole(role, value) {
   if (value === undefined || value === null) {
-    if (required) throw invalid(`roles.${role} is required with { provider, model }`)
-    throw invalid(`roles.${role} is invalid`)
+    throw invalid(`roles.${role} is required with { provider, model }`)
   }
   if (typeof value !== "object" || Array.isArray(value)) throw invalid(`roles.${role} must be an object`)
   const record = /** @type {Record<string, unknown>} */ (value)
   const provider = text(record.provider, `roles.${role}.provider`, 120)
   const model = text(record.model, `roles.${role}.model`, 200)
-  return { provider, model }
+  if (record.agent === undefined) return { provider, model }
+  return { provider, model, agent: text(record.agent, `${role}.agent`, 128) }
+}
+
+function choice(value, name, choices) {
+  if (!choices.includes(value)) throw invalid(`${name} must be one of ${choices.join(", ")}`)
+  return value
 }
 
 /**
  * @param {unknown} value
- * @returns {Array<{ name: string, command: string, timeoutMs?: number }>}
+ * @returns {Check[]}
  */
 function parseChecks(value) {
   if (!Array.isArray(value) || value.length === 0) {
@@ -92,8 +102,9 @@ function parseChecks(value) {
     if (seen.has(name)) throw invalid(`duplicate check name ${JSON.stringify(name)}`)
     seen.add(name)
     const command = text(record.command, `checks[${index}].command`, 2000)
-    /** @type {{ name: string, command: string, timeoutMs?: number }} */
+    /** @type {Check} */
     const check = { name, command }
+    if (record.kind !== undefined) check.kind = choice(record.kind, "check kind", ["test", "lint", "build", "check"])
     if (record.timeoutMs !== undefined) {
       check.timeoutMs = intOption(record.timeoutMs, `checks[${index}].timeoutMs`, 15 * 60 * 1000, 1000, 60 * 60 * 1000)
     }

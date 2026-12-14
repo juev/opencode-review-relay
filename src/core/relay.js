@@ -1,16 +1,11 @@
 /**
  * Sequential relay state machine. Host-neutral: it only reads a tree, asks for
  * a diff, runs checks, and calls role ports that return text.
- *
- * Step order is deterministic: the next pending plan step is chosen in code.
- * The tool-free orchestrator model authors a bounded guidance brief for every
- * implementation and repair; it never chooses IDs that control the gate.
  */
 
-import { RelayError, RelayStop, fail } from "../errors.js"
-import { parseBrief } from "./brief.js"
+import { RelayError, fail } from "../errors.js"
 import { evaluateGate } from "./gate.js"
-import { advisoryFindings, blockingFindings, parseReview } from "./review.js"
+import { advisoryFindings, blockingFindings, combineReviews } from "./review.js"
 
 /**
  * @typedef {{ id: string, title: string, scope: string, acceptance: string[], status: string, fixes: number }} RelayStep
@@ -25,14 +20,14 @@ import { advisoryFindings, blockingFindings, parseReview } from "./review.js"
  *   initialCandidate?: string,
  *   checksRequired?: boolean,
  *   claimFix?: () => boolean,
- *   config: { maxFixRounds: number, maxDiffBytes: number, fixer: boolean },
+ *   config: import("../config.js").RelayConfig,
  *   env: {
  *     tree(baseTree: string): Promise<string>,
+ *     generate?(): Promise<void>,
  *     snapshot(input: { baseTree: string, maxBytes: number }): Promise<{ tree: string, diff: { text: string, truncated: boolean, files: Array<{ status: string, path: string }> } }>,
  *     checks(): Promise<Array<{ name: string, ok: boolean, tail: string }>>,
  *   },
  *   ports: {
- *     brief(input: object): Promise<string>,
  *     work(input: object): Promise<void>,
  *     review(input: object): Promise<string>,
  *     note?(text: string): void,
@@ -55,7 +50,7 @@ export async function runRelay(input) {
   }
 
   let fixRounds = 0
-  /** @type {{ review: ReturnType<typeof parseReview>, checks: Array<{ name: string, ok: boolean, tail: string }>, truncated: boolean } | null} */
+  /** @type {{ review: ReturnType<typeof combineReviews>, checks: Array<{ name: string, ok: boolean, tail: string }>, truncated: boolean } | null} */
   let last = null
 
   const assertTree = async (expected, when) => {
@@ -81,16 +76,20 @@ export async function runRelay(input) {
     if (snapshot.tree !== candidate) {
       throw new RelayError("stale_tree", "the candidate changed before the reviewer ran")
     }
-    const text = await ports.review({
+    const request = {
       plan,
       steps: steps.filter((step) => step.status !== "pending"),
       diff: snapshot.diff.text,
       truncated: snapshot.diff.truncated,
       files: snapshot.diff.files,
-    })
+    }
+    const focuses = initialCandidate ? ["integration"] : ["requirements", "code"]
+    const answers = await Promise.allSettled(focuses.map(async (focus) => ports.review({ ...request, focus })))
+    const failure = answers.find((answer) => answer.status === "rejected")
+    if (failure) throw failure.reason
     let review
     try {
-      review = parseReview(text)
+      review = combineReviews(answers.filter((answer) => answer.status === "fulfilled").map((answer) => answer.value))
     } catch (error) {
       if (error instanceof TypeError) fail("malformed_review", `reviewer result rejected: ${error.message}`)
       throw error
@@ -136,16 +135,6 @@ export async function runRelay(input) {
     return blockers
   }
 
-  const brief = async (input, phase, allowedFindings) => {
-    const text = await ports.brief(input)
-    try {
-      return parseBrief(text, { phase, allowedFindings })
-    } catch (error) {
-      if (error instanceof TypeError) fail("malformed_brief", `brief rejected: ${error.message}`)
-      throw error
-    }
-  }
-
   const repair = async (step, { includeChecks = true } = {}) => {
     const label = step?.id ?? "final"
     let outcome = await observe()
@@ -165,44 +154,32 @@ export async function runRelay(input) {
           blockers: blockers.map((blocker) => blocker.id),
         })
       }
-      const allowedFindings = blockers.map((blocker) => blocker.id)
-      // The brief author sees authoritative summaries and IDs, never raw check
-      // logs or diff text. The fixer still receives the scoped output tail.
-      const guidance = await brief(
-        {
-          phase: "fix",
-          plan,
-          step,
-          receipts,
-          candidateTree: candidate,
-          blockers: blockers.map(({ id, kind, summary, file }) => ({ id, kind, summary, file })),
-          allowedFindings,
-        },
-        "fix",
-        allowedFindings,
-      )
-      if (guidance.action === "stop") throw new RelayStop(guidance.reason)
-      const selected = blockers.filter((blocker) => guidance.findingIds.includes(blocker.id))
       const before = await assertTree(candidate, "before the fixer ran")
       if (claimFix && !claimFix()) fail("fix_exhausted", "the relay used all available fix rounds")
       await ports.work({
         kind: "fix",
         step,
         plan,
-        findings: selected,
-        brief: guidance,
+        findings: blockers,
         candidateTree: candidate,
       })
       const after = await tree()
       if (after === before) {
-        fail("no_progress", `${label}: fix for ${selected.map((item) => item.id).join(", ")} changed nothing`)
+        fail("no_progress", `${label}: fix for ${blockers.map((item) => item.id).join(", ")} changed nothing`)
       }
-      candidate = after
+      candidate = await generate(after)
+      if (candidate === before) fail("no_progress", `${label}: generation undid the repair`)
       fixRounds += 1
       if (step) step.fixes += 1
       note(`relay: ${label} fix ${step ? step.fixes : fixRounds} applied`)
       outcome = await observe()
     }
+  }
+
+  async function generate(tree) {
+    if (!env.generate) return tree
+    await env.generate()
+    return env.tree(baseline.tree)
   }
 
   if (initialCandidate) last = await repair(null, { includeChecks: checksRequired })
@@ -214,26 +191,12 @@ export async function runRelay(input) {
     const step = pending[0]
     step.status = "working"
     await assertTree(candidate, `before step ${step.id}`)
-    const guidance = await brief(
-      {
-        phase: "step",
-        plan,
-        step,
-        index: steps.findIndex((item) => item.id === step.id) + 1,
-        total: steps.length,
-        receipts,
-        candidateTree: candidate,
-      },
-      "step",
-    )
-    if (guidance.action === "stop") throw new RelayStop(guidance.reason)
-    // The brief call must not hide an external tree change.
-    await assertTree(candidate, `before step ${step.id}`)
     const before = candidate
-    await ports.work({ kind: "step", step, plan, brief: guidance, candidateTree: candidate })
+    await ports.work({ kind: "step", step, plan, candidateTree: candidate })
     const after = await tree()
     if (after === before) fail("no_progress", `${step.id}: the worker changed nothing`)
-    candidate = after
+    candidate = await generate(after)
+    if (candidate === before) fail("no_progress", `${step.id}: generation undid the worker's changes`)
     note(`relay: ${step.id} worker finished (tree ${short(candidate)})`)
 
     const outcome = await repair(step, { includeChecks: checksRequired && pending.length === 1 })
@@ -292,11 +255,13 @@ export function approvalMessages(result) {
     `relay: approved — ${result.steps.length} step(s), ${result.fixRounds} fix round(s)`,
     `candidate tree ${tree}; checks passed; reviewer approved with no blocking findings.`,
   ].join("\n")]
-  // Stay under both hosts' receipt caps without silently dropping findings.
-  for (let offset = 0; offset < result.advisories.length; offset += 4) {
-    const lines = result.advisories.slice(offset, offset + 4).map((finding) => {
+  // Keep step evidence tied to the snapshot on which it was observed.
+  const advisories = result.advisories.filter((finding) => finding.severity !== "nit")
+  for (let offset = 0; offset < advisories.length; offset += 4) {
+    const lines = advisories.slice(offset, offset + 4).map((finding) => {
       const where = finding.file ? ` (${oneLine(finding.file, 80)})` : ""
-      return `- [${finding.id}] ${finding.severity}${where}: ${oneLine(finding.summary, 150)}`
+      const origin = finding.step ? `${finding.step}@${short(finding.tree)} ` : ""
+      return `- ${origin}[${finding.id}] ${finding.severity}${where}: ${oneLine(finding.summary, 150)}`
     })
     messages.push([`Advisory findings (not blocking) for candidate ${tree}:`, ...lines].join("\n"))
   }

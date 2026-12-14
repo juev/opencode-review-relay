@@ -1,6 +1,6 @@
 # opencode-review-relay
 
-Run an approved OpenCode plan in isolated Git worktrees. After an independent review and your checks pass, the relay fast-forwards your local branch to the reviewed commit.
+Run an approved OpenCode plan in isolated Git worktrees. Relay reviews each step, checks the combined result, then stages it and returns control to Build.
 
 ## Install
 
@@ -14,7 +14,6 @@ Add the npm package to `opencode.jsonc`:
     "package": "opencode-review-relay",
     "options": {
       "roles": {
-        "orchestrator": { "provider": "routing", "model": "sol" },
         "worker": { "provider": "coding", "model": "flash" },
         "reviewer": { "provider": "reviewing", "model": "sol" }
       },
@@ -30,9 +29,26 @@ Replace the sample model IDs and check command with ones that work in your proje
 
 1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Select **Plan** before the first prompt. Use the planning model of your choice and keep the session in that directory.
 2. Ask for the final plan. When it ends with a `relay-plan` block, switch out of **Plan** and choose **Run relay** in the confirmation form.
-3. Follow the status messages. When all steps, the final review, and your checks pass, the relay advances your local branch. It does not push.
+3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. All steps share `maxFixRounds` (default: 3).
+4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
 
 Local edits or a change to the original branch or commit can block apply. Preserve your edits and start from a clean checkout before trying again. If apply is refused after review, the relay reports where it kept the reviewed commit.
+
+## Upgrading from 0.2.0
+
+Relay now leaves HEAD unchanged. Build can commit or publish according to your instructions. Remove `roles.orchestrator` from existing configurations; Relay ignores it. The confirmation form describes the handoff before you approve.
+
+## Roles and plans
+
+Set `agent` on the worker, fixer or reviewer to select an OpenCode profile. Define profiles with `mode: all` in `~/.config/opencode/agents/` so isolated sessions can select them. Roles keep their configured models and Relay restrictions. Reviewers must return Relay JSON. See the [workflow contract](docs/specs/relay-workflow.md) for approval rules.
+
+Use `dependsOn: []` for independent steps that write different files. Omitting the field makes the step depend on the previous one. Include verified symbols or invariants in each step's optional `context` string (800 characters). Relay passes up to 2,400 characters of the step's notes and its direct dependencies' notes to the step.
+
+## Checks and logs
+
+`prepare`, `generate` and `stepChecks` take the same command format as `checks`. Omit unused lists. `prepare` runs in every new worktree and may populate ignored dependencies. `generate` runs after each worker or repair, before review. Include generated files in the reviewed change. `stepChecks` run on each step. `checks` remain mandatory for the combined result. A check that changes the candidate stops the run.
+
+To keep full logs, set `checkLog` to the absolute path of a trusted Node script implementing `create -- /bin/sh -c <command>` and `record <kind> <exit-code> <log-path>`. The first call creates the file and prints its path. `kind` defaults to `check`; `test`, `build` and `lint` are also supported. Relay reports log paths to the parent and sends at most the last 800 characters of failed output to the repair session. Stage receipts never replace the parent session's verification.
 
 ## Workspace limits
 

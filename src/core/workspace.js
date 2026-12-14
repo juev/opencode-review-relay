@@ -1,4 +1,4 @@
-/** Private review stages and a single native fast-forward of the approved Git tree. */
+/** Private review stages and a single native squash merge of the approved Git tree. */
 import { execFile, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { constants, createReadStream, createWriteStream } from "node:fs"
@@ -1329,17 +1329,26 @@ export async function openWorkspace(directory, options = {}) {
       await assertSourceReady(root, gitDir)
       await verifyCheckoutAttrs(sourceEnv())
       await verifyIdentity(head)
-      startedMerge = true
-      // Branch options are parsed before argv, and a configured strategy can
-      // disable fast-forward. Pin the strategy and the already checked tree.
+      if (await lstatOrNull(path.join(gitDir, "SQUASH_MSG"))) {
+        fail("unsupported_source", "review the existing SQUASH_MSG before staging another change")
+      }
+      // Use --no-overwrite-ignore. read-tree -u can
+      // silently replace ignored files when materializing a new tracked path.
       const mergeOptions = `branch.${branch.slice("refs/heads/".length)}.mergeOptions`
+      startedMerge = true
       await gitOk(["-C", root, attrSource, `--config-env=${mergeOptions}=RELAY_EMPTY_MERGE_OPTIONS`,
-        "merge", "--strategy=ort", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--", commit], {
+        "merge", "--strategy=ort", "--ff-only", "--squash",
+        "--no-autostash", "--no-overwrite-ignore", "--", commit], {
         env: sourceEnv({ RELAY_EMPTY_MERGE_OPTIONS: "" }), what: "merge --ff-only",
       })
-      await verifyState(commit, candidate)
+      await verifyIdentity(head)
+      await assertSourceTree(root, await readSourceIndex(root), candidate, limits, store.objectFormat)
+      if (splitNul(await gitOk(["-C", root, "ls-files", "-z", "--others", "--exclude-standard"], { env: sourceEnv() })).length) {
+        fail("source_changed", "new untracked files appeared during apply")
+      }
+      await verifyIdentity(head)
       retainScratch = alreadyRetained
-      return { candidateTree, commit, changed: true }
+      return { candidateTree, commit: head, changed: true, staged: true }
     } catch (error) {
       const uncertainty = startedMerge ? "; inspect git status and HEAD before retrying (no automatic rollback was attempted)" : ""
       const recovery = commit ? `commit ${commit}` : `tree ${candidateTree}`

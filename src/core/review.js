@@ -1,9 +1,7 @@
 /**
  * Reviewer result protocol.
  *
- * Only a `blocking` finding holds a candidate. `minor` and `nit` findings are
- * advisory: they are preserved in the final report but do not trigger a fix and
- * do not block approval. Contradictory reviews fail closed:
+ * Legacy blocking/minor labels remain valid. Contradictory reviews fail closed:
  * - `approve` may carry advisories but never a blocking finding;
  * - `changes_requested` must carry at least one blocking finding.
  */
@@ -11,8 +9,9 @@
 import { extractJson } from "./json.js"
 
 export const VERDICTS = ["approve", "changes_requested"]
-export const SEVERITIES = ["blocking", "minor", "nit"]
-export const ADVISORY_SEVERITIES = ["minor", "nit"]
+const BLOCKING = ["blocking", "blocker", "critical", "high"]
+export const ADVISORY_SEVERITIES = ["medium", "low", "minor", "nit"]
+export const SEVERITIES = [...BLOCKING, ...ADVISORY_SEVERITIES]
 export const MAX_FINDINGS = 20
 
 /**
@@ -71,7 +70,7 @@ export function validateReview(raw) {
     return { id: `F${index + 1}`, severity, summary: finding.summary.trim(), file, instruction }
   })
 
-  const blocking = findings.filter((finding) => finding.severity === "blocking")
+  const blocking = findings.filter((finding) => BLOCKING.includes(finding.severity))
   if (value.verdict === "approve" && blocking.length > 0) {
     throw new TypeError("reviewer approved with a blocking finding")
   }
@@ -87,7 +86,7 @@ export function validateReview(raw) {
  */
 export function blockingFindings(review) {
   if (!review) return []
-  return review.findings.filter((finding) => finding.severity === "blocking")
+  return review.findings.filter((finding) => BLOCKING.includes(finding.severity))
 }
 
 /**
@@ -96,5 +95,23 @@ export function blockingFindings(review) {
  */
 export function advisoryFindings(review) {
   if (!review) return []
-  return review.findings.filter((finding) => finding.severity !== "blocking")
+  return review.findings.filter((finding) => ADVISORY_SEVERITIES.includes(finding.severity))
+}
+
+// Validate each verdict before merging so a second reviewer cannot mask an
+// invalid approval. A duplicate advisory must never downgrade a blocker.
+export function combineReviews(texts) {
+  const findings = new Map()
+  for (const text of texts) {
+    for (const finding of parseReview(text).findings) {
+      const key = JSON.stringify([finding.file, finding.summary])
+      const prior = findings.get(key)
+      if (!prior || SEVERITIES.indexOf(finding.severity) < SEVERITIES.indexOf(prior.severity)) {
+        findings.set(key, finding)
+      }
+    }
+  }
+  const merged = [...findings.values()].map((finding, i) => ({ ...finding, id: `F${i + 1}` }))
+  const blocked = merged.some((finding) => BLOCKING.includes(finding.severity))
+  return { verdict: blocked ? "changes_requested" : "approve", findings: merged }
 }

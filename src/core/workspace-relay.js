@@ -15,9 +15,25 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
   }
   const inStage = async (tree, input) => {
     const stage = await workspace.stage(tree)
+    let host
     try {
-      const host = await createHost(stage.root)
+      host = await createHost(stage.root)
       const { baseline: { tree: baselineTree }, checksRequired = true } = input
+      const label = input.initialCandidate ? "final" : input.plan.steps[0].id
+      const commands = async (specs) => {
+        const results = await host.env.checks(specs)
+        if (specs && results.length !== specs.length) fail("checks_missing", `${label}: incomplete command results`)
+        for (const result of results) {
+          if (result.logPath) await note(`relay: ${label} ${result.name}: ${result.ok ? "pass" : "fail"}; log ${result.logPath}`)
+        }
+        return results
+      }
+      const requireSuccess = async (specs, phase) => {
+        const results = await commands(specs)
+        const failed = results.find((result) => !result.ok)
+        if (failed) fail(`${phase}_failed`, `${label} ${phase}: ${failed.name}`)
+      }
+      if (config.prepare?.length) await requireSuccess(config.prepare, "prepare")
       return await runRelay({
         ...input,
         config,
@@ -28,12 +44,13 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
             const candidate = await stage.tree()
             return { tree: candidate, diff: await stage.diff(baselineTree, candidate, config.maxDiffBytes) }
           },
-          checks: checksRequired ? () => host.env.checks() : undefined,
+          checks: checksRequired ? () => commands(input.initialCandidate ? config.checks : config.stepChecks) : undefined,
+          generate: config.generate?.length ? () => requireSuccess(config.generate, "generate") : undefined,
         },
-        ports: { brief: host.brief, work: host.work, review: host.review, note },
+        ports: { work: host.work, review: host.review, note },
       })
     } finally {
-      await stage.dispose()
+      try { await host?.dispose?.() } finally { await stage.dispose() }
     }
   }
 
@@ -46,11 +63,16 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
     const waveBase = current
     note(`relay: starting ${next.map(({ id }) => id).join(", ")} on ${waveBase.slice(0, 12)}`)
     // Join siblings before cleanup even when one step fails.
-    const wave = await Promise.allSettled(next.map((step) => inStage(waveBase, {
-      plan: { ...plan, steps: [step] },
-      baseline: { tree: waveBase },
-      checksRequired: false,
-    })))
+    const wave = await Promise.allSettled(next.map((step) => {
+      const notes = plan.steps.filter((dep) => step.dependsOn?.includes(dep.id) && dep.context)
+        .map((dep) => `${dep.id}: ${dep.context}`)
+      const scoped = notes.length ? { ...step, context: [step.context, ...notes].filter(Boolean).join("\n").slice(0, 2400) } : step
+      return inStage(waveBase, {
+        plan: { ...plan, steps: [scoped] },
+        baseline: { tree: waveBase },
+        checksRequired: Boolean(config.stepChecks?.length),
+      })
+    }))
     const failed = wave.find(({ status }) => status === "rejected")
     if (failed) throw failed.reason
     const results = wave.map(({ value }) => value)
@@ -63,11 +85,22 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
   // Apply materializes the reviewed commit before the final clean-source gate
   // so a refusal leaves the operator a durable candidate to recover.
   const applyReceipt = await workspace.apply(combined.candidateTree)
-  note(applyReceipt.changed
-    ? `relay: fast-forwarded to ${applyReceipt.commit}`
-    : `relay: no changes to apply; HEAD remains ${applyReceipt.commit}`)
+  if (applyReceipt.changed) await note(`relay: staged reviewed changes; HEAD remains ${applyReceipt.commit}`)
+  else note(`relay: no changes to apply; HEAD remains ${applyReceipt.commit}`)
+  const advisories = combined.advisories.filter((finding) => finding.severity !== "nit")
+  const seen = new Set(advisories.map(({ file, summary }) => JSON.stringify([file, summary])))
+  for (const [step, result] of done) {
+    for (const finding of result.advisories) {
+      const key = JSON.stringify([finding.file, finding.summary])
+      if (finding.severity !== "nit" && !seen.has(key)) {
+        seen.add(key)
+        advisories.push({ ...finding, step, tree: result.candidateTree })
+      }
+    }
+  }
   return {
     ...combined,
+    advisories,
     steps: plan.steps.map(({ id }) => done.get(id).steps[0]),
     fixRounds,
     applyReceipt,

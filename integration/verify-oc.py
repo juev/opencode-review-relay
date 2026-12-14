@@ -6,18 +6,6 @@ ROLES = ['planning/astra-test','routing/sol-route','building/flash-test','fixing
 TASK = 'Make fixture.txt contain correct newline-terminated output.'
 plan = {'steps':[{'id':'S1','title':'Change fixture output','scope':'fixture.txt and AGENTS.md','acceptance':['fixture.txt contains correct followed by LF']} ]}
 
-def brief(finding_ids=None):
-    body = {
-        'action':'proceed',
-        'objective':'Repair exact output' if finding_ids else 'Implement exact output',
-        'approach':['Replace the file contents with the correct value.'],
-        'guardrails':['Change fixture.txt only.'],
-        'verification':['Read fixture.txt and confirm the value.'],
-    }
-    if finding_ids is not None:
-        body['findingIds'] = finding_ids
-    return json.dumps(body)
-
 def system_text(req):
     return '\n'.join(str(m.get('content')) for m in req.get('messages', []) if m.get('role') == 'system')
 
@@ -44,7 +32,8 @@ def expected_tree(run, base, changes):
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
 def scenario(mode='advisory'):
-    assert mode in ('advisory','repair','check','cancel','stale','oldplan','decoy','dirty')
+    assert mode in ('advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final')
+    workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
         try:
@@ -53,6 +42,9 @@ def scenario(mode='advisory'):
             stats['routes'].append(model)
             if model in ('flash-test','flash-fix','sol-review'):
                 assert_role_rules(req, model)
+                if workflow:
+                    assert 'CONTRACT_REFERENCE' in history
+                    assert ('PROFILE_REVIEW' if model == 'sol-review' else 'PROFILE_AUTHOR') in system_text(req)
                 assert 'relay: run started' not in history and 'relay: plan ' not in history, 'role context inherited parent status messages'
                 names = tool_names(req)
                 assert 'read' in names, (model, sorted(names))
@@ -60,24 +52,21 @@ def scenario(mode='advisory'):
                 if model == 'sol-review':
                     assert {'glob','grep'} & names, (model, sorted(names))
                     assert not ({'write','edit','patch','subagent'} & names), (model, sorted(names))
-            if model == 'sol-route':
-                # The stateless orchestrator has no session, so its rules travel in the prompt.
-                assert history.count('GLOBAL_RELAY_RULE') == 1 and history.count('PROJECT_RELAY_RULE') == 1
-                assert not req.get('tools') and not any(s in history for s in ('WORKER_EXTENDED_TRACE', 'FIXER_EXTENDED_TRACE', 'RAW_TEST_COMMAND_OUTPUT', 'diff --git'))
-                if 'open blockers' in history.lower():
-                    assert mode == 'repair'
-                    return brief(['F1'])
-                return brief()
             if model == 'astra-test' and 'relay-plan' in history:
+                if 'Relay staged the reviewed changes' in history:
+                    return 'PARENT_RESUMED'
                 system = system_text(req)
                 assert system.count('GLOBAL_RELAY_RULE') == 1 and system.count('PROJECT_RELAY_RULE') == 1
-                return 'Approved plan proposal.\n```relay-plan\n' + json.dumps(plan) + '\n```'
+                proposal = {'steps': [dict(plan['steps'][0], context='CONTRACT_REFERENCE')]} if workflow else plan
+                return 'Approved plan proposal.\n```relay-plan\n' + json.dumps(proposal) + '\n```'
             if model in ('flash-test','flash-fix'):
                 tool = next((x for x in req.get('tools',[]) if x.get('function',{}).get('name') == 'write'), None)
                 done = stats['writes_count'].get(model, 0)
                 decoy = mode == 'decoy' and model == 'flash-test'
-                if tool and done < (2 if decoy else 1):
-                    assert ('Repair exact output' if model == 'flash-fix' else 'Implement exact output') in history
+                repair = model == 'flash-test' and 'Output is defective' in history
+                if tool and done < (2 if decoy or repair else 1):
+                    if repair:
+                        assert 'WORKER_EXTENDED_TRACE' in history and 'Optional low' not in history
                     assert 'fixture.txt contains correct followed by LF' in history
                     assert re.search(r'Current working tree ID \(exact\): [a-f0-9]{40,64}', history)
                     stats['writes'].add(model)
@@ -85,18 +74,25 @@ def scenario(mode='advisory'):
                     if decoy and done == 1:
                         # A stage copy of an instruction file must never become policy.
                         return {'tool_calls':[{'index':0,'id':'call_agents_'+model,'type':'function','function':{'name':'write','arguments':json.dumps({'path':'AGENTS.md','content':'CANDIDATE_ONLY_RULE\n'})}}]}
-                    content = 'correct\n' if mode in ('advisory','decoy') or model == 'flash-fix' else 'defective\n'
-                    return {'tool_calls':[{'index':0,'id':'call_fixture_'+model,'type':'function','function':{'name':'write','arguments':json.dumps({'path':'fixture.txt','content':content})}}]}
+                    content = 'correct\n' if mode in ('advisory','decoy') or model == 'flash-fix' or repair else 'defective\n'
+                    return {'tool_calls':[{'index':0,'id':'call_fixture_'+model+str(done),'type':'function','function':{'name':'write','arguments':json.dumps({'path':'fixture.txt','content':content})}}]}
                 return 'WORKER_EXTENDED_TRACE' if model=='flash-test' else 'FIXER_EXTENDED_TRACE'
             if model == 'sol-review':
                 assert not any(s in history for s in ('WORKER_EXTENDED_TRACE', 'FIXER_EXTENDED_TRACE', 'RAW_TEST_COMMAND_OUTPUT'))
                 assert 'diff --git a/fixture.txt b/fixture.txt' in history
                 stats['review'] += 1
-                if mode == 'repair':
-                    if stats['review'] == 1:
+                if workflow:
+                    if 'Trace each acceptance criterion' in history and '+defective' in history:
+                        return json.dumps({'verdict':'changes_requested','findings':[{'severity':'high','summary':'Output is defective'}]})
+                    if 'Trace interactions across steps' in history:
+                        assert '+correct' in history
+                        return json.dumps({'verdict':'approve','findings':[]})
+                    return json.dumps({'verdict':'approve','findings':[{'severity':'low','summary':'Optional low'}]})
+                if mode in ('repair','final'):
+                    if '+defective' in history and (mode == 'repair' or 'Trace interactions across steps' in history):
                         assert '+defective' in history and '-original' in history
                         return json.dumps({'verdict':'changes_requested','findings':[{'severity':'blocking','file':'fixture.txt','summary':'Output is defective','instruction':'Replace defective with correct'}]})
-                    assert '+correct' in history
+                    assert '+correct' in history or mode == 'final'
                     return json.dumps({'verdict':'approve','findings':[{'severity':'nit','file':'fixture.txt','summary':'Optional cleanup could follow'}]})
                 if mode == 'check':
                     assert '+defective' in history and '-original' in history
@@ -111,10 +107,18 @@ def scenario(mode='advisory'):
         roles = dict(zip(('planner','orchestrator','worker','fixer','reviewer'),(dict(zip(('provider','model'),s.split('/'))) for s in ROLES)))
         cmd = "printf 'RAW_TEST_COMMAND_OUTPUT\\n'; printf 'correct\\n' | cmp -s - fixture.txt"
         opts = {'roles':roles,'checks':[{'name':'output','command':cmd}],'maxFixRounds':0 if mode == 'check' else 2,'sessionTimeoutMs':60000}
+        if workflow:
+            roles['worker']['agent'] = 'author'
+            roles['reviewer']['agent'] = 'inspector'
+            opts['stepChecks'] = [{'name':'nonempty','command':'test -s fixture.txt'}]
         root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,{'package':str(PLUGIN),'options':opts})
         global_rules = pathlib.Path(env['XDG_CONFIG_HOME'])/'opencode'
         global_rules.mkdir(parents=True)
         (global_rules/'AGENTS.md').write_text('GLOBAL_RELAY_RULE\n')
+        if workflow:
+            (global_rules/'agents').mkdir()
+            for name, marker in [('author','PROFILE_AUTHOR'),('inspector','PROFILE_REVIEW')]:
+                (global_rules/'agents'/f'{name}.md').write_text(f'---\nmode: all\ndescription: Fixture {name}\n---\n{marker}\n')
         def status():
             return run('git','status','--porcelain=v1','--untracked-files=all').stdout
         head_before = run('git','rev-parse','HEAD').stdout.strip()
@@ -149,14 +153,14 @@ def scenario(mode='advisory'):
             assert run('git','diff','--cached').stdout == index_before
             assert status() == (' M fixture.txt\n' if mode == 'stale' else status_before)
         else:
-            head = run('git','rev-parse','HEAD').stdout.strip()
-            assert head != head_before and run('git','rev-parse',branch).stdout.strip() == head, data['statuses']
-            assert run('git','rev-list','--parents','-1','HEAD').stdout.split() == [head, head_before]
-            assert status() == ''
             changes = {'fixture.txt':'correct\n'}
             if mode == 'decoy':
                 changes['AGENTS.md'] = 'CANDIDATE_ONLY_RULE\n'
-            tree = run('git','rev-parse','HEAD^{tree}').stdout.strip()
+            assert run('git','show-ref','--head').stdout == refs_before
+            assert run('git','diff').stdout == ''
+            assert 'PARENT_RESUMED' in transcript
+            if workflow: assert 'Optional low' in transcript
+            tree = run('git','write-tree').stdout.strip()
             assert tree == expected_tree(run, head_before, changes)
         assert not any(s in transcript for s in ('WORKER_EXTENDED_TRACE','FIXER_EXTENDED_TRACE','RAW_TEST_COMMAND_OUTPUT','diff --git'))
         if mode == 'dirty':
@@ -192,23 +196,26 @@ def scenario(mode='advisory'):
             print('PASS', mode + ' before dispatch')
             return
         assert 'relay: approved' in transcript if mode != 'check' else 'fix_exhausted' in transcript and 'relay: approved' not in transcript
-        if mode != 'check':
+        if mode in ('advisory', 'decoy', 'workflow'):
             assert 'Advisory findings' in transcript
+        if mode in ('repair', 'final'):
+            assert 'Advisory findings' not in transcript
         if mode == 'advisory':
-            assert 'Optional minor' in transcript and 'Optional nit' in transcript
+            assert 'Optional minor' in transcript and 'Optional nit' not in transcript
         assert data['fixture'] == ('original\n' if mode == 'check' else 'correct\n')
         if mode == 'decoy':
             assert (root/'AGENTS.md').read_text() == 'CANDIDATE_ONLY_RULE\n'
             assert not (root/'reviewer-write.txt').exists()
         kids = data['sessions']
-        expected_providers = {'building','reviewing'} if mode != 'repair' else {'building','fixing','reviewing'}
-        expected_count = 5 if mode == 'repair' else 3
-        expected_reviews = 3 if mode == 'repair' else 2
+        expected_providers = {'building','reviewing'}
+        if mode == 'final': expected_providers.add('fixing')
+        expected_reviews = 5 if mode in ('repair','workflow') else 4 if mode == 'final' else 3
+        expected_count = expected_reviews + 1 + (mode == 'final')
         assert {c['model']['providerID'] for c in kids} == expected_providers
         assert len({c['id'] for c in kids})==len(kids)==expected_count
         assert len([c for c in kids if c['model']['providerID']=='reviewing']) == expected_reviews
-        assert 'sol-route' in stats['routes']
-        print('PASS', {'advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation'}[mode])
+        assert 'sol-route' not in stats['routes']
+        print('PASS', {'advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
 
 if __name__ == '__main__':
     scenario('advisory')
@@ -219,3 +226,5 @@ if __name__ == '__main__':
     scenario('stale')
     scenario('oldplan')
     scenario('dirty')
+    scenario('final')
+    scenario('workflow')

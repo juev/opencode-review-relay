@@ -73,7 +73,9 @@ if (mode === 'dirty') {
   const cancel = mode === 'cancel' || mode === 'oldplan';
   await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: cancel ? 'cancel' : 'run' } }, call);
   const terminal = cancel ? /plan discarded/ : mode === 'stale' ? /refusing to start.*source changed/ : /relay: (approved|failed|stopped)/;
-  await until(async () => terminal.test(await statuses()), 'review relay');
+  if (!cancel && mode !== 'stale' && mode !== 'check') {
+    await until(async () => /PARENT_RESUMED|relay: (failed|stopped)/.test(JSON.stringify(await messages()) + await statuses()), 'resumed parent');
+  } else await until(async () => terminal.test(await statuses()), 'review relay');
   if (mode === 'oldplan') {
     await expectRestored();
     const before = (await approvalForms()).map(f => f.id);

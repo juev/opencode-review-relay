@@ -5,8 +5,6 @@ import { parseConfig } from "../src/config.js"
 
 const base = {
   roles: {
-
-    orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },
     reviewer: { provider: "sol", model: "sol-1" },
   },
@@ -44,11 +42,14 @@ test("roles may share a model; the fixer defaults to the worker", () => {
 
 test("invalid options fail closed", () => {
   assert.throws(() => parseConfig(undefined), /must be an object/)
-  assert.throws(() => parseConfig({ ...base, roles: { ...base.roles, orchestrator: undefined } }), /orchestrator is required/)
   assert.throws(() => parseConfig({ ...base, roles: { ...base.roles, worker: { provider: " ", model: "x" } } }), /provider/)
   assert.throws(() => parseConfig({ ...base, checks: [] }), /non-empty array/)
   assert.throws(() => parseConfig({ ...base, checks: [{ name: "a", command: "true" }, { name: "a", command: "true" }] }), /duplicate/)
   assert.throws(() => parseConfig({ ...base, maxFixRounds: 99 }), /maxFixRounds/)
   assert.throws(() => parseConfig({ ...base, maxDiffBytes: 100 }), /maxDiffBytes/)
   assert.throws(() => parseConfig({ ...base, maxParallel: 5 }), /maxParallel/)
+  for (const invalid of [
+    { roles: { ...base.roles, reviewer: { ...base.roles.reviewer, agent: "" } } }, { checkLog: "./check-log.mjs" },
+    { stepChecks: [{ name: "test", command: "" }] },
+  ]) assert.throws(() => parseConfig({ ...base, ...invalid }))
 })
