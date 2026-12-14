@@ -147,6 +147,10 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
       git: false,
       baseline,
       disposed: false,
+      hasBaselineFile: (name) => git(root, "ls-tree", "--name-only", "HEAD", "--", name) === name,
+      async readBaselineFile(name) {
+        return this.hasBaselineFile(name) ? git(root, "show", `HEAD:${name}`) : undefined
+      },
       async verifySource() {
         const current = await worktreeTree(root)
         if (current !== baseline) {
@@ -385,6 +389,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     updates,
     interrupts,
     runs,
+    disposals,
     info,
     transcript,
     get workspaces() {
@@ -479,6 +484,38 @@ test("leaving Plan only offers a bound form; switching away never executes", asy
   assert.equal(h.runs.length, 0)
 })
 
+test("unknown automatic checks release Build without offering approval or dispatching a worker", async (t) => {
+  const h = await harness(t, { options: { ...options, checks: "auto" } })
+  t.after(h.cleanup)
+  await h.enterPlanWithRules()
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(({ text }) => /Set options.checks explicitly/.test(text)), "checks refusal")
+  await waitFor(() => h.disposals.length === 1, "workspace cleanup")
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.equal(h.forms.length, 0)
+  assert.equal(h.runs.length, 0)
+})
+
+test("automatic checks shown before approval are the commands sent to the run", async (t) => {
+  const h = await harness(t, {
+    options: { ...options, checks: "auto" },
+    async beforeBaseline(root) {
+      await writeFile(path.join(root, "go.mod"), "module example.com/fixture\n")
+      git(root, "add", "go.mod")
+      git(root, "commit", "-m", "Go module")
+    },
+  })
+  t.after(h.cleanup)
+  await h.enterPlanWithRules()
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.forms.length === 1, "approval form")
+  assert.ok(h.forms[0].fields[0].description.includes("go test ./..."))
+  assert.equal(h.runs.length, 0)
+  h.reply("form_1", "run")
+  await waitFor(() => h.runs.length === 1, "relay run")
+  assert.deepEqual(h.runs[0].config.checks, [{ name: "test", command: "go test ./...", kind: "test" }])
+})
+
 test("explicit confirmation runs the workspace relay and restores the parent session", async (t) => {
   const h = await harness(t)
   t.after(h.cleanup)
@@ -494,6 +531,7 @@ test("explicit confirmation runs the workspace relay and restores the parent ses
   assert.equal(run.workspace.root, h.root)
   assert.deepEqual(run.plan.steps[0], steps[0])
   assert.equal(run.config.maxSteps, 12)
+  assert.deepEqual(run.config.checks, options.checks)
   assert.equal(typeof run.createHost, "function")
   assert.equal(typeof run.note, "function")
 

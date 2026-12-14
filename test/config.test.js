@@ -24,6 +24,16 @@ test("minimal valid options get documented defaults", () => {
   assert.deepEqual(config.checks, [{ name: "unit", command: "npm test" }])
 })
 
+test("only final checks opt into automatic discovery", () => {
+  assert.equal(parseConfig({ ...base, checks: "auto" }).checks, "auto")
+  for (const checks of [undefined, null, "AUTO", true]) {
+    assert.throws(() => parseConfig({ ...base, checks }), /options.checks/)
+  }
+  for (const key of ["prepare", "generate", "stepChecks"]) {
+    assert.throws(() => parseConfig({ ...base, [key]: "auto" }), /non-empty array/)
+  }
+})
+
 test("roles may share a model; the fixer defaults to the worker", () => {
   const shared = parseConfig({
     ...base,

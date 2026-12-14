@@ -67,6 +67,8 @@ if (mode === 'dirty') {
   await planTurn(task);
   await switchTo('build');
   const form = await until(async () => (await approvalForms())[0], 'plan approval');
+  const expected = { workflow: 'make -f Makefile test', check: 'npm test' }[mode];
+  if (expected && !form.fields[0].description.includes(expected)) throw new Error(`missing check: ${expected}`);
   if (fixture() !== 'original\n') throw new Error('unexpected write before approval');
   await expectGated();
   if (mode === 'stale') writeFileSync(directory + '/fixture.txt', 'new outside edit\n');

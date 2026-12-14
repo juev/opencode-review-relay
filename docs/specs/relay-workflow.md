@@ -19,9 +19,25 @@ to the step tree, separate from the final verdict.
 
 The first step repair goes back to the author in the same
 stage. Further repairs and final integration fixes use fresh sessions.
-The run shares one repair budget. Only operator-defined commands may run.
+The run shares one repair budget.
 Preparation may populate ignored dependencies. Generation runs before the
 review snapshot; checks must leave that snapshot unchanged.
+
+## Final checks
+
+The operator supplies a non-empty `checks` list or selects `"auto"`. An
+explicit list bypasses discovery. In automatic mode, Relay selects the
+[documented commands](../../README.md#checks-and-logs) from the Plan baseline
+and binds them to the approval form. Repairs reuse that list. Commands run
+against the candidate, so changes to recipes or npm scripts affect what runs.
+
+Discovery reads regular files at the Git root. It reads at most 1 MiB each
+from `Makefile` and `package.json`. It recognizes literal single-target
+Make rules without evaluating includes, variables or conditions. A `.PHONY`
+declaration alone does not count. Use explicit checks for dynamic rules.
+If discovery fails or cannot select a test, Relay offers no form, restores
+Build permissions and starts no worker. All final checks must pass before
+staging.
 
 ## Delivery
 

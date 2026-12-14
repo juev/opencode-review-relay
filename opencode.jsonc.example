@@ -22,6 +22,7 @@
         // "generate": [{ "name": "generate", "command": "npm run generate" }],
         // "stepChecks": [{ "name": "lint", "kind": "lint", "command": "npm run lint" }],
         // "checkLog": "/absolute/path/to/check-log.mjs",
+        // For global use, omit the npm prepare step and replace the list below with "auto".
         "checks": [{ "name": "unit", "kind": "test", "command": "npm test", "timeoutMs": 600000 }],
         "maxFixRounds": 3,
         "maxDiffBytes": 120000,

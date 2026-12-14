@@ -57,7 +57,7 @@ const MAX_RULES_BYTES = 200_000
 /**
  * @param {{
  *   ctx: any,
- *   config: import("../config.js").RelayConfig,
+ *   config: import("../config.js").RelayConfig & {checks: import("../config.js").Check[]},
  *   parentSessionID: string,
  *   repoRoot: string,
  *   rules?: string,

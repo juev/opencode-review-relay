@@ -1,6 +1,6 @@
 {
   "name": "opencode-review-relay",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Run an approved OpenCode plan in Git worktrees and apply it after independent review and checks.",
   "type": "module",
   "license": "MIT",
