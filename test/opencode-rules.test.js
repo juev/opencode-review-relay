@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -254,7 +254,7 @@ test("a captured AGENTS.md that vanished is also a gap", async (t) => {
 
 /** A temp tree with the given files, cleaned up after the test. */
 async function tree(t, files) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "relay-rules-"))
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "relay-rules-"))
   t.after(async () => {
     // Restore permissions so the recursive remove can reach everything.
     await chmod(path.join(root, "AGENTS.md"), 0o644).catch(() => {})

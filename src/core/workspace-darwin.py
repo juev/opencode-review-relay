@@ -70,7 +70,7 @@ class Darwin:
             return None
         return tuple(info.fsid)
 
-    def access(self, fd, info, scratch=False):
+    def access(self, fd, info):
         if info.st_flags or info.st_mode & 0o7000:
             return "special"
         if self.mount(fd) is None:
@@ -104,9 +104,8 @@ class Darwin:
             return "special" if c.get_errno() in UNSUPPORTED else "unknown"
         if size == 0:
             return "plain"
-        # macOS can tag a newly created scratch directory. The source probe
-        # stays strict because Git can replace existing inodes during apply.
-        if scratch and stat.S_ISDIR(info.st_mode) and size == len(PROVENANCE_XATTR):
+        # macOS can tag any newly created inode. Accept only that exact name.
+        if size == len(PROVENANCE_XATTR):
             names = c.create_string_buffer(size)
             if self.listxattr(fd, names, size, XATTR_SHOWCOMPRESSION) != size:
                 return "unknown"
@@ -154,12 +153,12 @@ def open_leaf(parent, leaf, kind):
         os.close(fd)
 
 
-def probe(abi, path, scratch=False):
+def probe(abi, path):
     try:
         parts = components(path)
         with directory(parts[:-1]) as parent:
             if not parts:
-                return abi.access(parent, os.fstat(parent), scratch)
+                return abi.access(parent, os.fstat(parent))
             leaf = parts[-1]
             before = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             kind = stat.S_IFMT(before.st_mode)
@@ -169,7 +168,7 @@ def probe(abi, path, scratch=False):
                 info = os.fstat(fd)
                 if identity(before) != identity(info) or stat.S_IFMT(info.st_mode) != kind:
                     return "unknown"
-                result = abi.access(fd, info, scratch)
+                result = abi.access(fd, info)
                 if result == "plain":
                     after = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                     if identity(after) != identity(info) or after.st_ctime_ns != info.st_ctime_ns:
@@ -190,9 +189,8 @@ def load_abi():
 
 def main(args):
     abi = load_abi()
-    scratch = args[:1] == ["--scratch"]
-    for path in args[1:] if scratch else args:
-        print(probe(abi, path, scratch) if abi is not None else "unknown")
+    for path in args:
+        print(probe(abi, path) if abi is not None else "unknown")
 
 
 if __name__ == "__main__":
