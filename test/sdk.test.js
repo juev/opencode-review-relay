@@ -1,7 +1,14 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import pkg from "../package.json" with { type: "json" }
 
 import { definition, PLUGIN_ID } from "../src/plugin.js"
+
+test("the package exposes the Relay composer panel alongside its server", () => {
+  assert.equal(pkg.exports["./tui"], "./src/tui.tsx")
+  assert.ok(existsSync(new URL("../src/tui.tsx", import.meta.url)))
+})
 
 test("the installed @opencode/plugin accepts the exported definition", async (t) => {
   let sdk

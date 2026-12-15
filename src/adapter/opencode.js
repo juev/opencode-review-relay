@@ -159,7 +159,10 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     registerRoleStage(session.id, repoRoot)
     let completed = false
     try {
-      const inbox = await ctx.session.prompt({ sessionID: session.id, text: prompt, delivery: "queue" })
+      // Tag this turn, not the session: repairs reuse authors and retained sessions accept manual prompts.
+      const inbox = await ctx.session.prompt({
+        sessionID: session.id, text: prompt, delivery: "queue", metadata: { relay: metadata },
+      })
       await waitForIdle(session.id)
       const messages = await ctx.session.context({ sessionID: session.id })
       const text = await readFinalAssistant(messages, inbox?.id, session.id)
@@ -264,7 +267,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
         role: "reviewer",
         title: `relay · ${focus} review`,
         prompt: reviewerPrompt({ task: plan.task, steps, diff, truncated, files, focus }),
-        metadata: { phase: "review", focus },
+        metadata: { phase: "review", focus, step: focus === "integration" ? null : steps[0]?.id ?? null },
       })
     },
 

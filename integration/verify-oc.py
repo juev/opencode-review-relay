@@ -229,6 +229,14 @@ def scenario(mode='advisory'):
         assert {c['model']['providerID'] for c in kids} == expected_providers
         assert len({c['id'] for c in kids})==len(kids)==expected_count
         assert len([c for c in kids if c['model']['providerID']=='reviewing']) == expected_reviews
+        if workflow:
+            labels = [c['metadata']['relay'] for c in kids]
+            assert sorted((r['focus'], r['step']) for r in labels if r['phase'] == 'review') == [
+                ('code', 'S1'), ('code', 'S1'), ('integration', None), ('requirements', 'S1'), ('requirements', 'S1')]
+            author, = [c for c in kids if c['metadata']['relay']['role'] == 'worker']
+            assert sorted(data['turns']) == ['fix', 'work']
+            assert author['model']['id'] == 'flash-test' and author['metadata']['relay']['step'] == 'S1'
+            assert stats['routes'].count('astra-test') == 2
         assert 'sol-route' not in stats['routes']
         print('PASS', {'advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
 

@@ -34,6 +34,12 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 
 Local edits or a change to the original branch or commit can block apply. Preserve your edits and start from a clean checkout before trying again. If apply is refused after review, the relay reports where it kept the reviewed commit.
 
+## Watch a run in the terminal
+
+The same plugin entry loads a live **Review Relay** block above the parent session's prompt. Each running role shows its step (when applicable), stage, model ID and elapsed seconds. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model. Rows disappear when the role stops.
+
+Click a row or use `/relay` to choose an active session. Use `/relay` there to return to the parent. Opening a role shows its normal OpenCode transcript; the progress block itself never copies prompts, command arguments, output or diffs into the parent chat. Navigation does not pause the run.
+
 ## Upgrading from 0.2.0
 
 Relay now leaves HEAD unchanged. Build can commit or publish according to your instructions. Remove `roles.orchestrator` from existing configurations; Relay ignores it. The confirmation form describes the handoff before you approve.
