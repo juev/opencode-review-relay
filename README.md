@@ -48,6 +48,8 @@ Relay now leaves HEAD unchanged. Build can commit or publish according to your i
 
 Relay supplies hidden `relay-worker`, `relay-reviewer` and `relay-fixer` profiles. Configure models in `roles` above. No agent files are required. With stock OpenCode, cycling agents still switches only between Build and Plan. The first step repair stays with its author; a fresh repair uses `relay-fixer` and defaults to the worker model.
 
+Workers and fixers can run focused tests, take measurements and look up documentation. OpenCode permissions control `shell`, `bash`, `execute` (Code Mode), `webfetch` and `websearch`. Relay blocks these tools for reviewers. A worker’s own tests do not replace the configured checks.
+
 To use your own profile, set `agent` on the role. If you omit `fixer`, it also inherits an explicit worker profile. Overrides must be available in every worktree. Relay does not change their visibility or relax its tool limits. Reviewers must return Relay JSON.
 
 To migrate, remove the `agent` overrides and retire any redundant profile files from `~/.config/opencode/agents/`. Keep profiles with custom rules if you still need them; add `hidden: true` to their front matter to hide them from the switcher. Rename conflicting profiles or select them explicitly. Built-ins inherit the default agent’s permissions. Relay carries missing local denials into the session and stops if it cannot reconcile the two rule sets without granting access. See the [workflow contract](docs/specs/relay-workflow.md) for approval rules.
@@ -80,7 +82,7 @@ Relay accepts `core.autocrlf` unset, `false` or `input`. With `input`, Git can r
 
 Relay refuses to stage changes that could discard ACLs, extended attributes or other protected metadata. On macOS, it allows `com.apple.provenance` as the only extended attribute on a file, directory or symlink. Git may replace or drop that tag when it replaces the file.
 
-Worktrees are not a sandbox. Check commands run with the OpenCode server user's access. Use the relay with repositories and checks you trust.
+Worktrees are not a sandbox. Relay checks native file paths against the worktree. Shell commands from workers and fixers, like configured checks, run with the OpenCode server user’s access and can affect files outside the worktree.
 
 ## Development
 

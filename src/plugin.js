@@ -1848,8 +1848,8 @@ export function createDefinition(dependencies = {}) {
               }
             }
             if (!stageTargets(event.tool, event.input)) return
-            let root = typeof event.sessionID === "string" ? ROLE_STAGES.get(event.sessionID) : undefined
-            if (!root) {
+            let stage = typeof event.sessionID === "string" ? ROLE_STAGES.get(event.sessionID) : undefined
+            if (!stage) {
               // The stage may be served by a different plugin instance than the
               // one that created the role session. Its relay metadata is
               // server-side state and its own Location is the stage root, so
@@ -1861,10 +1861,10 @@ export function createDefinition(dependencies = {}) {
                 info = null
               }
               if (!info?.metadata?.relay?.parentSessionID) return
-              root = info.location?.directory
+              stage = { root: info.location?.directory, role: info.metadata.relay.role }
             }
-            if (!root) throw new Error(`relay: refused ${event.tool} — the role session has no resolvable stage root`)
-            const violation = stageViolation(event, root)
+            if (!stage.root) throw new Error(`relay: refused ${event.tool} — the role session has no resolvable stage root`)
+            const violation = stageViolation(event, stage.root, stage.role)
             if (violation) throw new Error(`relay: refused ${event.tool} — ${violation}`)
           })
         } catch (error) {

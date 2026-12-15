@@ -108,7 +108,6 @@ test("role sessions use their models and the real checkout directory, never a pa
   assert.deepEqual(fake.created[1].model, { providerID: "flash", id: "flash-2-fix" })
   assert.deepEqual(fake.created[2].model, { providerID: "sol", id: "sol-1" })
 
-  // Reviewers lose writes and shell; workers and fixers lose shell but keep writes.
   assert.deepEqual(fake.created[2].permissions, REVIEWER_PERMISSIONS)
   assert.deepEqual(fake.created[0].permissions, WRITER_PERMISSIONS)
   assert.deepEqual(fake.created[1].permissions, WRITER_PERMISSIONS)
@@ -224,10 +223,12 @@ test("role profiles only deny, so operator denials are never overridden", () => 
       "reads and writes stay in the stage",
     )
   }
-  assert.ok(REVIEWER_PERMISSIONS.some((rule) => rule.action === "edit" && rule.effect === "deny"))
-  assert.ok(!WRITER_PERMISSIONS.some((rule) => rule.action === "edit"), "writers keep edit")
+  for (const action of ["edit", "shell", "bash", "execute", "webfetch", "websearch"]) {
+    assert.ok(REVIEWER_PERMISSIONS.some((rule) => rule.action === action), `reviewers lose ${action}`)
+    assert.ok(!WRITER_PERMISSIONS.some((rule) => rule.action === action), `writers inherit ${action}`)
+  }
   for (const profile of [REVIEWER_PERMISSIONS, WRITER_PERMISSIONS]) {
-    for (const action of ["shell", "subagent", "webfetch", "websearch", "artifact_publish", "question"]) {
+    for (const action of ["cd", "subagent", "artifact_publish", "question"]) {
       assert.ok(profile.some((rule) => rule.action === action && rule.effect === "deny"), `${action} is denied`)
     }
   }
@@ -271,6 +272,7 @@ test("worker and fixer prompts carry the trusted contract, exact tree", async ()
   assert.match(fake.prompts[2].text, /Approved plan for the final candidate/)
   assert.match(fake.prompts[2].text, /src\/x\.js/)
   assert.match(fake.prompts[2].text, /src\/y\.js[\s\S]+combined behavior/)
+  for (const { text } of fake.prompts) assert.doesNotMatch(text, /no shell|cannot run shell/)
 })
 
 test("captured rules reach role sessions once as a session instruction entry", async () => {

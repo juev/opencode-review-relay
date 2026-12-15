@@ -17,6 +17,14 @@ step context. Context contains short research notes, such as symbols, contract
 references or invariants. It cannot supply shell commands. Each step sees its
 own notes and the notes from its direct dependencies. Final review sees the plan.
 
+Workers and fixers inherit the agent’s rules for `shell`, `bash`, `execute`,
+`webfetch` and `websearch`. Relay adds no allow rules. Reviewers cannot use
+these tools or edit files. Relay uses the session role, even for custom agents
+and repairs that reuse the worker session. All roles keep the restrictions on
+`cd`, `external_directory`, `subagent`, `question` and `artifact_publish`.
+Native file path checks do not isolate shell processes. A role’s own commands
+do not count as configured checks.
+
 Each reviewer works in a fresh read-only session on the same tree.
 All reviewers must finish before a repair or cleanup. A malformed response,
 an incomplete diff or a changed tree prevents approval. Blocker, critical and

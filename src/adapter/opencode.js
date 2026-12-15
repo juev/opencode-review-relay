@@ -22,32 +22,25 @@ import { RelayError } from "../errors.js"
  * Denials always narrow: the session keeps the operator's agent rules for
  * everything they already restrict, and the host's default applies elsewhere.
  *
- * Writes stay in the stage because `external_directory` is denied; tool paths
- * that resolve outside the session's working directory hit that action.
+ * The stage hook also checks native file paths. It cannot confine processes
+ * launched by workers and fixers through shell.
  */
-const STAGE_GUARDRAILS = Object.freeze([
-  { action: "shell", resource: "*", effect: "deny" },
-  { action: "bash", resource: "*", effect: "deny" },
-  // Code Mode and cd can run arbitrary code or move the resolution base.
-  { action: "execute", resource: "*", effect: "deny" },
+export const WRITER_PERMISSIONS = Object.freeze([
   { action: "cd", resource: "*", effect: "deny" },
   { action: "subagent", resource: "*", effect: "deny" },
-  { action: "webfetch", resource: "*", effect: "deny" },
-  { action: "websearch", resource: "*", effect: "deny" },
   { action: "artifact_publish", resource: "*", effect: "deny" },
   { action: "question", resource: "*", effect: "deny" },
   { action: "external_directory", resource: "*", effect: "deny" },
 ])
 
-/** Workers and fixers may write inside the stage, but never shell out. */
-export const WRITER_PERMISSIONS = Object.freeze([
-  ...STAGE_GUARDRAILS,
-])
-
-/** Reviewers additionally lose every mutating tool. */
 export const REVIEWER_PERMISSIONS = Object.freeze([
+  ...WRITER_PERMISSIONS,
   { action: "edit", resource: "*", effect: "deny" },
-  ...STAGE_GUARDRAILS,
+  { action: "shell", resource: "*", effect: "deny" },
+  { action: "bash", resource: "*", effect: "deny" },
+  { action: "execute", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "deny" },
 ])
 
 const ROLE_SYSTEM = {
@@ -221,7 +214,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     // The stage root is the authority for every native path this session's
     // tools may touch; register it before the first request can emit a tool
     // call. `execute.before` consults this map.
-    registerRoleStage(session.id, repoRoot)
+    registerRoleStage(session.id, repoRoot, sessionRole)
     let completed = false
     try {
       // Tag this turn, not the session: repairs reuse authors and retained sessions accept manual prompts.
