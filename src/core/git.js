@@ -137,10 +137,8 @@ export async function worktreeTree(root, options = {}) {
  * @param {string} root
  * @param {string} baseTree
  * @param {string} candidateTree
- * @param {{ maxBytes?: number }} [options]
  */
-export async function diffTrees(root, baseTree, candidateTree, options = {}) {
-  const maxBytes = options.maxBytes ?? 120_000
+export async function diffTrees(root, baseTree, candidateTree) {
   if (!baseTree || !candidateTree) throw new RelayError("diff_failed", "missing tree for diff")
   const patchResult = await execGit(
     root,
@@ -157,56 +155,31 @@ export async function diffTrees(root, baseTree, candidateTree, options = {}) {
       baseTree,
       candidateTree,
     ],
-    { maxBuffer: Math.max(maxBytes * 8, DEFAULT_MAX_BUFFER) },
+    { maxBuffer: Infinity },
   )
   if (patchResult.missing) throw new RelayError("git_missing", "git executable not found on PATH")
   if (patchResult.code !== 0) {
     throw new RelayError("diff_failed", `git diff-tree failed: ${patchResult.stderr.trim().split("\n")[0]}`)
   }
 
-  const nameStatus = await execGit(root, [
+  const nameStatus = await gitOrFail(root, [
     "diff-tree",
     "-r",
     "--no-renames",
     "--name-status",
     baseTree,
     candidateTree,
-  ])
+  ], { maxBuffer: Infinity })
   const files = []
-  if (nameStatus.code === 0) {
-    for (const line of nameStatus.stdout.split("\n")) {
-      if (!line.trim()) continue
-      const [status, ...rest] = line.split("\t")
-      if (!status || rest.length === 0) continue
-      files.push({ status: status.trim(), path: rest.join("\t") })
-      if (files.length >= 500) break
-    }
+  for (const line of nameStatus.split("\n")) {
+    if (!line.trim()) continue
+    const [status, ...rest] = line.split("\t")
+    if (!status || rest.length === 0) continue
+    files.push({ status: status.trim(), path: rest.join("\t") })
   }
 
-  if (patchResult.maxBufferExceeded) {
-    return {
-      text: "",
-      files,
-      truncated: true,
-      bytes: null,
-      omitted: true,
-      note: "diff exceeded the capture limit",
-    }
-  }
-
-  const full = patchResult.stdout
-  const bytes = Buffer.byteLength(full, "utf8")
-  if (bytes <= maxBytes) {
-    return { text: full, files, truncated: false, bytes, omitted: false }
-  }
-  const cut = Buffer.from(full, "utf8").subarray(0, maxBytes).toString("utf8")
-  return {
-    text: `${cut}\n\n[diff truncated: ${bytes - maxBytes} of ${bytes} bytes omitted]\n`,
-    files,
-    truncated: true,
-    bytes,
-    omitted: false,
-  }
+  const text = patchResult.stdout
+  return { text, files, bytes: Buffer.byteLength(text), truncated: false }
 }
 
 /**

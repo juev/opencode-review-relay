@@ -279,7 +279,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     },
     runWorkspaceRelay: async (input) => {
       runs.push(input)
-      return result
+      return typeof result === "function" ? result(input) : result
     },
     ...(idleConfirmMs === undefined ? {} : { idleConfirmMs }),
     ...(cacheLimit === undefined ? {} : { cacheLimit }),
@@ -560,12 +560,53 @@ test("/relay-run binds the visible revision, gates once and hands the staged res
   assert.equal(h.runs.length, 1)
   assert.equal(h.runs[0].plan.task, "Уточни план")
   assert.equal(h.runs[0].plan.steps[0].title, "Revised")
-  assert.deepEqual(h.synthetics.map(s => s.description), [
-    "Relay · Started · 1 step", "Relay · Checks and review passed", "Relay · Returning to Build",
-  ])
+  assert.deepEqual(h.synthetics.map(s => s.description), ["Relay · Changes staged"])
+  assert.match(h.synthetics[0].text, /Relay staged the reviewed changes.*\nrelay: approved/)
   assert.equal(planHash(h.runs[0].plan), request.planHash)
   assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
   assert.deepEqual(h.forms, [])
+})
+
+test("the staged handoff keeps log paths and review evidence, with only one wake even on overflow", async t => {
+  const advisories = Array.from({ length: 12 }, (_, i) => ({
+    id: `F${i}`, severity: "low", summary: "x".repeat(150), file: "a.js",
+  }))
+  const h = await initialPlan(t, { result({ onCheckLog }) {
+    onCheckLog("relay: final test: pass; log /checks/test.log")
+    return { ...relayResult(), advisories, applyReceipt: { changed: true } }
+  } })
+  await accepted(h)
+  await waitFor(() => h.synthetics.some(s => s.resume), "handoff after review details")
+  assert.equal(h.synthetics.filter(s => s.resume).length, 1)
+  assert.ok(h.synthetics.at(-1).resume)
+  assert.ok(h.synthetics.every(s => s.text.length <= 1500))
+  const text = h.synthetics.map(s => s.text).join("\n")
+  assert.match(text, /\/checks\/test\.log/)
+  for (const { id } of advisories) assert.equal(text.split(`[${id}]`).length, 2)
+})
+
+test("failed checks produce one error with the log path and never resume Build", async t => {
+  const h = await initialPlan(t, { result({ onCheckLog }) {
+    onCheckLog("relay: final test: fail; log /checks/failed.log")
+    throw new RelayError("fix_exhausted", "no repairs left")
+  } })
+  await accepted(h)
+  await waitFor(() => h.synthetics.length, "failure")
+  assert.deepEqual(h.synthetics.map(s => s.description), ["Relay · Run failed"])
+  assert.equal(h.synthetics[0].resume, false)
+  assert.match(h.synthetics[0].text, /fix_exhausted.*\n.*\/checks\/failed\.log/)
+})
+
+test("a busy Build receives the staged report without resuming", async t => {
+  const h = await initialPlan(t, { result() {
+    h.info.time.busy = Date.now()
+    return { ...relayResult(), applyReceipt: { changed: true } }
+  } })
+  await accepted(h)
+  await waitFor(() => h.synthetics.length, "manual handoff")
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].resume, false)
+  assert.match(h.synthetics[0].text, /Continue delivery manually\.\nrelay: approved/)
 })
 
 test("Plan text, a form reply and a normal Build switch do not authorize or interrupt anything", async t => {
@@ -832,15 +873,13 @@ test("explicit confirmation runs the workspace relay and restores the parent ses
   assert.equal(run.config.maxSteps, 12)
   assert.deepEqual(run.config.checks, options.checks)
   assert.equal(typeof run.createHost, "function")
-  assert.equal(typeof run.note, "function")
 
   // The parent is locked down during the run and restored afterwards.
   assert.deepEqual(h.updates[0], DENY_ALL_PERMISSIONS)
   assert.deepEqual(h.updates[1], [])
 
-  run.note("relay: worker progress")
-  await waitFor(() => h.synthetics.some(({ text }) => /worker progress/.test(text)), "note receipt")
   await waitFor(() => h.synthetics.some(({ text }) => /relay: approved/.test(text)), "approval receipt")
+  assert.deepEqual(h.synthetics.map(s => s.description), ["Relay · No changes to stage"])
   await waitFor(() => h.workspaces === 1 && h.runs.length === 1, "single workspace")
 
   // No synthetic in this flow may resume/wake the Build agent.

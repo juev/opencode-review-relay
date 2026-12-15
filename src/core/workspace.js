@@ -106,7 +106,6 @@ async function assertPlainMetadata(paths) {
   }
 }
 
-const DEFAULT_DIFF_BYTES = 120_000
 const DEFAULT_MAX_FILES = 20_000
 const DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 const DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024
@@ -249,7 +248,7 @@ function runGit(args, options = {}) {
       if (stderr.length < 1_000_000) stderr += chunk.toString("utf8")
     })
     child.stdin.on("error", () => {
-      /* the child may exit before consuming all input (for example a diff limit) */
+      /* the child may exit before consuming all input */
     })
     child.on("close", (code) => {
       finish({
@@ -654,13 +653,12 @@ async function readTree(tree, store) {
  * @param {string} base
  * @param {string} candidate
  * @param {{ gitDir: string }} store
- * @param {number} [limit]
  * @returns {Promise<Array<{ status: string, path: string }>>}
  */
-async function readChanges(base, candidate, store, limit = Infinity) {
+async function readChanges(base, candidate, store) {
   const output = await gitOk(
     ["diff-tree", "-r", "-z", "--no-renames", "--name-status", base, candidate],
-    { env: storeEnv(store), what: "diff-tree" },
+    { env: storeEnv(store), what: "diff-tree", maxBuffer: Infinity },
   )
   const parts = splitNul(output)
   const changes = []
@@ -669,7 +667,6 @@ async function readChanges(base, candidate, store, limit = Infinity) {
     const file = parts[index + 1]
     if (!status || !file) continue
     changes.push({ status, path: file })
-    if (changes.length >= limit) break
   }
   return changes
 }
@@ -1001,25 +998,14 @@ export async function openWorkspace(directory, options = {}) {
   }
 
   /**
-   * @param {number | { maxBytes?: number }} [maxBytes]
-   */
-  function resolveMaxBytes(maxBytes) {
-    if (typeof maxBytes === "number") return positive(maxBytes, DEFAULT_DIFF_BYTES)
-    if (maxBytes && typeof maxBytes === "object") return positive(maxBytes.maxBytes, DEFAULT_DIFF_BYTES)
-    return DEFAULT_DIFF_BYTES
-  }
-
-  /**
    * @param {string} baseTree
    * @param {string} candidateTree
-   * @param {number | { maxBytes?: number }} [maxBytes]
    */
-  async function diff(baseTree, candidateTree, maxBytes) {
+  async function diff(baseTree, candidateTree) {
     ensureOpen()
     if (!trees.has(baseTree) || !trees.has(candidateTree)) {
       fail("unknown_tree", "diff requested for a tree that does not belong to this workspace")
     }
-    const limit = resolveMaxBytes(maxBytes)
     const patch = await runGit(
       [
         "diff-tree",
@@ -1036,37 +1022,16 @@ export async function openWorkspace(directory, options = {}) {
       ],
       {
         env: storeEnv(store),
-        maxBuffer: Math.max(limit * 8, 8 * 1024 * 1024),
+        maxBuffer: Infinity,
       },
     )
     if (patch.missing) fail("git_missing", "git executable not found on PATH")
-    if (patch.maxBufferExceeded) {
-      return {
-        text: "",
-        truncated: true,
-        files: await readChanges(baseTree, candidateTree, store, 500),
-        bytes: null,
-        omitted: true,
-        note: "diff exceeded the capture limit",
-      }
-    }
     if (patch.code !== 0) {
       const first = patch.stderr.trim().split("\n")[0] || "unknown error"
       fail("diff_failed", `git diff-tree failed: ${first}`)
     }
-    const files = await readChanges(baseTree, candidateTree, store, 500)
-    const bytes = patch.stdout.length
-    if (bytes <= limit) {
-      return { text: patch.stdout.toString("utf8"), truncated: false, files, bytes, omitted: false }
-    }
-    const cut = patch.stdout.subarray(0, limit).toString("utf8")
-    return {
-      text: `${cut}\n\n[diff truncated: ${bytes - limit} of ${bytes} bytes omitted]\n`,
-      truncated: true,
-      files,
-      bytes,
-      omitted: false,
-    }
+    const files = await readChanges(baseTree, candidateTree, store)
+    return { text: patch.stdout.toString("utf8"), files, bytes: patch.stdout.length, truncated: false }
   }
 
   /**
@@ -1382,6 +1347,28 @@ export async function openWorkspace(directory, options = {}) {
     }
   }
 
+  // Draft commits are private snapshots, never candidates for automatic apply.
+  async function retainDrafts(drafts) {
+    ensureOpen()
+    const updates = []
+    for (const [name, tree] of drafts) {
+      if (!/^[A-Za-z0-9_-]+$/.test(name) || !trees.has(tree) || tree === baseline) {
+        fail("invalid_draft", "cannot retain an unknown draft")
+      }
+      updates.push(`create refs/relay/drafts/${name} ${trees.get(tree).commit}\n`)
+    }
+    if (!updates.length) return
+    retainScratch = true
+    try {
+      await gitOk(["update-ref", "--stdin"], { env: storeEnv(store), input: Buffer.from(updates.join("")) })
+    } catch (error) {
+      fail("draft_ref_failed", `could not pin drafts in ${store.gitDir}: ${error.message}`, {
+        objectStore: store.gitDir, retainedScratch: true,
+      })
+    }
+    return store.gitDir
+  }
+
   async function dispose() {
     if (disposed) return
     disposed = true
@@ -1394,6 +1381,7 @@ export async function openWorkspace(directory, options = {}) {
     root, git: true, baseline, scratch, stage, diff, integrate, verifySource, dispose,
     identity: Object.freeze({ branch, head, gitDir }),
     hasBaselineFile, readBaselineFile,
+    retainDrafts: drafts => withStoreLock(() => retainDrafts(drafts)),
     apply: (candidateTree) => withStoreLock(() => applyCandidate(candidateTree)),
   }
 }

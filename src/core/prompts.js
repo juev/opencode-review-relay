@@ -134,9 +134,9 @@ Reply with a short summary of what you changed. Do not paste diffs or whole file
 
 /**
  * @param {{ task: string, steps: Array<{ id: string, title: string, scope: string, acceptance: string[] }>,
- *   diff: string, truncated: boolean, files: Array<{ status: string, path: string }>, focus?: string }} input
+ *   diff: string, files: Array<{ status: string, path: string }>, focus?: string }} input
  */
-export function reviewerPrompt({ task, steps, diff, truncated, files, focus }) {
+export function reviewerPrompt({ task, steps, diff, files, focus }) {
   const emphasis = {
     requirements: "Trace each acceptance criterion through user-visible behavior and tests. Identify omissions and changes outside scope.",
     code: "Inspect correctness, error paths, races, data integrity and regressions. Verify findings against callers and guards.",
@@ -162,7 +162,7 @@ Cumulative diff from the approved baseline to the current candidate:
 ${diff || "(empty)"}
 \`\`\`
 
-${truncated ? "WARNING: the diff was truncated by the relay. You cannot see the whole change. Report a blocking finding about the truncation; do not approve.\n" : ""}Review rules:
+Review rules:
 - Use blocker, critical or high for demonstrated serious defects, regressions or missed acceptance criteria. These require repair.
 - Use medium or low for non-blocking observations. Omit nits. Cite the file and concrete failure path. Do not speculate.
 - Use verdict \`approve\` when no blocking finding remains; an approval may include advisory findings.

@@ -1,20 +1,43 @@
-import { fail } from "../errors.js"
+import { RelayError, fail } from "../errors.js"
 import { runRelay } from "./relay.js"
 
 /** Only an approved combined candidate is allowed to reach the user's files. */
-export async function runWorkspaceRelay({ workspace, plan, config, createHost, note = () => {} }) {
+export async function runWorkspaceRelay({ workspace, plan, config, createHost, note = () => {}, onCheckLog = note }) {
   const base = workspace.baseline
   let current = base
-  let fixRounds = 0
   const done = new Map()
   const maxParallel = config.maxParallel ?? 2
-  const claimFix = () => {
-    if (fixRounds >= config.maxFixRounds) return false
-    fixRounds += 1
-    return true
+  // A failed wave can contain several incompatible candidates. Keep each
+  // separately, including earlier revisions in case the last repair regressed.
+  const drafts = new Map()
+  const stop = async (error, phase) => {
+    if (!workspace.retainDrafts) throw error
+    if (current !== base) drafts.set("completed", current)
+    if (!drafts.size) throw error
+    const code = error instanceof RelayError ? error.code : "run_failed"
+    const reason = error?.message ?? String(error)
+    const name = drafts.has(phase) ? phase : drafts.keys().next().value
+    let objectStore
+    try {
+      objectStore = await workspace.retainDrafts(drafts)
+    } catch (saveError) {
+      fail(code, `${saveError.message}; draft tree ${drafts.get(name)}. Original failure: ${reason}`, saveError.detail)
+    }
+    const draftRef = `refs/relay/drafts/${name}`
+    const git = `git --git-dir='${objectStore.replaceAll("'", "'\\''")}'`
+    fail(code, `${phase}: unapproved draft. Inspect with:\n${git} diff --binary refs/relay/base ${draftRef}\n` +
+      (drafts.size > 1 ? `Other snapshots: ${git} for-each-ref refs/relay/drafts\n` : "") + reason, {
+      ...error?.detail, phase, objectStore, draftRef, retainedScratch: true,
+    })
   }
-  const inStage = async (tree, input) => {
+  const inStage = async (tree, input, phase) => {
     const stage = await workspace.stage(tree)
+    let revision = 0
+    const remember = candidate => {
+      if (candidate === base || candidate === tree || candidate === drafts.get(phase)) return
+      if (drafts.has(phase)) drafts.set(`${phase}-${++revision}`, drafts.get(phase))
+      drafts.set(phase, candidate)
+    }
     let host
     try {
       host = await createHost(stage.root)
@@ -24,7 +47,7 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
         const results = await host.env.checks(specs)
         if (specs && results.length !== specs.length) fail("checks_missing", `${label}: incomplete command results`)
         for (const result of results) {
-          if (result.logPath) await note(`relay: ${label} ${result.name}: ${result.ok ? "pass" : "fail"}; log ${result.logPath}`,
+          if (result.logPath) await onCheckLog(`relay: ${label} ${result.name}: ${result.ok ? "pass" : "fail"}; log ${result.logPath}`,
             `${label} · Check ${result.ok ? "passed" : "failed"}`)
         }
         return results
@@ -38,18 +61,26 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
       return await runRelay({
         ...input,
         config,
-        claimFix,
         env: {
-          tree: () => stage.tree(),
+          tree: async () => {
+            const candidate = await stage.tree()
+            remember(candidate)
+            return candidate
+          },
           snapshot: async () => {
             const candidate = await stage.tree()
-            return { tree: candidate, diff: await stage.diff(baselineTree, candidate, config.maxDiffBytes) }
+            return { tree: candidate, diff: await stage.diff(baselineTree, candidate) }
           },
           checks: checksRequired ? () => commands(input.initialCandidate ? config.checks : config.stepChecks) : undefined,
           generate: config.generate?.length ? () => requireSuccess(config.generate, "generate") : undefined,
         },
         ports: { work: host.work, review: host.review, note },
       })
+    } catch (error) {
+      // An interrupted worker or fixer can have new edits since the last snapshot.
+      // Keep the earlier snapshots even if these files cannot be captured.
+      try { remember(await stage.tree()) } catch { /* Preserve the original failure. */ }
+      throw error
     } finally {
       try { await host?.dispose?.() } finally { await stage.dispose() }
     }
@@ -65,6 +96,7 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
     const ids = next.map(({ id }) => id).join(", ")
     note(`relay: starting ${ids} on ${waveBase.slice(0, 12)}`, `Starting ${ids}`)
     // Join siblings before cleanup even when one step fails.
+    const phase = step => `step-${plan.steps.indexOf(step) + 1}-${step.id}`
     const wave = await Promise.allSettled(next.map((step) => {
       const notes = plan.steps.filter((dep) => step.dependsOn?.includes(dep.id) && dep.context)
         .map((dep) => `${dep.id}: ${dep.context}`)
@@ -73,17 +105,23 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
         plan: { ...plan, steps: [scoped] },
         baseline: { tree: waveBase },
         checksRequired: Boolean(config.stepChecks?.length),
-      })
+      }, phase(step))
     }))
-    const failed = wave.find(({ status }) => status === "rejected")
-    if (failed) throw failed.reason
+    const failed = wave.findIndex(({ status }) => status === "rejected")
+    if (failed !== -1) return stop(wave[failed].reason, phase(next[failed]))
     const results = wave.map(({ value }) => value)
-    current = results.length === 1 ? results[0].candidateTree :
-      await workspace.integrate(waveBase, results.map(({ candidateTree }) => candidateTree))
+    try {
+      current = results.length === 1 ? results[0].candidateTree :
+        await workspace.integrate(waveBase, results.map(({ candidateTree }) => candidateTree))
+    } catch (error) {
+      return stop(error, "integration")
+    }
+    drafts.clear()
     for (const result of results) done.set(result.steps[0].id, result)
   }
 
-  const combined = await inStage(current, { plan, baseline: { tree: base }, initialCandidate: current })
+  const combined = await inStage(current, { plan, baseline: { tree: base }, initialCandidate: current }, "final")
+    .catch(error => stop(error, "final"))
   // Apply materializes the reviewed commit before the final clean-source gate
   // so a refusal leaves the operator a durable candidate to recover.
   const applyReceipt = await workspace.apply(combined.candidateTree)
@@ -104,7 +142,7 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
     ...combined,
     advisories,
     steps: plan.steps.map(({ id }) => done.get(id).steps[0]),
-    fixRounds,
+    fixRounds: combined.fixRounds + [...done.values()].reduce((sum, step) => sum + step.fixRounds, 0),
     applyReceipt,
   }
 }

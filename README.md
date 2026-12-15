@@ -29,7 +29,7 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 
 1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Start directly in **Plan** or switch to **Plan** before the first prompt. Keep the session in that directory.
 2. Discuss the plan and ask for a final proposal. While still in **Plan**, enter `/relay-run` in the terminal. This approves the latest completed proposal. Relay verifies it, selects Build and blocks Build’s tools during the run.
-3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. All steps share `maxFixRounds` (default: 3).
+3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. Each step and the final integration review get their own `maxFixRounds` allowance (default: 3). Set it to `0` to stop at the first blocker.
 4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
 
 The terminal hides the `relay-plan` JSON in rendered Markdown. To inspect the steps before approval, set `session.markdown` to `"source"` in `~/.config/opencode/cli.json`. If the last answer has no complete plan, ask Plan to restate it.
@@ -37,6 +37,14 @@ The terminal hides the `relay-plan` JSON in rendered Markdown. To inspect the st
 Switching to Build yourself leaves Plan without starting Relay. If you configured `"approval": "form"`, remove that option before upgrading. Relay now accepts only `"command"`, the default.
 
 Local edits or a change to the original branch or commit can block apply. Preserve your edits and start from a clean checkout before trying again. If apply is refused after review, the relay reports where it kept the reviewed commit.
+
+### Recover an unfinished run
+
+If a step or final review fails after Relay captured changes, open `/relay` in the parent session. The report shows the failure and a `git diff --binary` command. Run it to inspect the draft or redirect its output to a patch file. The draft has **not** passed review. Relay leaves your checkout untouched.
+
+The private Git store lives under the system temporary directory. Export the patch before the system cleans it up. `refs/relay/base` points to the starting commit. Under `refs/relay/drafts/`, `completed` holds the last combined result, `step-<number>-<id>` holds a single parallel step on top of its starting tree, and `final` holds integration edits. Numbered suffixes identify earlier revisions. Parallel drafts can conflict.
+
+Relay sends each reviewer the full Git diff and changed file list in one prompt. Final review covers the whole plan from the starting commit. Relay ignores the old `maxDiffBytes` option. If the model rejects the prompt because it exceeds the context window, export the draft and retry with a larger context window or a smaller plan.
 
 ### If Plan was interrupted
 
@@ -46,9 +54,11 @@ If Relay cannot verify the snapshot or the session’s original directory, the t
 
 ## Watch a run in the terminal
 
-The **Review Relay** panel above the prompt shows each active role, its position in the plan, current activity, tool call count, model and elapsed time. For example, `2/4  docs Worker · Patching · 3 tool calls` means the worker is editing the second step of four. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model. Rows disappear when the role stops. The chat shows milestones such as `Relay · S1 · Review passed` and `Relay · Changes staged`.
+Click the worker count below the prompt, press **Alt+R** or type `/relay` to open **Relay workers**. The count includes active reviewers and fixers. Each row shows the step, role, activity, model and elapsed time. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model.
 
-Click a row or use `/relay` to choose an active session. To return to the parent, click **← Back to Relay** above the prompt or use `/relay`. Opening a role shows its normal OpenCode transcript; the progress block itself never copies prompts, command arguments, output or diffs into the parent chat. Navigation does not pause the run.
+Click a row or use **↑/↓** and **Enter** to open its transcript. **Esc** closes the list. To return to the parent, click **← Back to Relay** above the prompt, press **Alt+R** or use `/relay`. Navigation does not pause the run.
+
+Relay posts the result or error in the parent chat when the run ends. Review notes and check log paths appear in the report. If they exceed the message limit, Relay sends the extra details separately.
 
 ## Upgrading from 0.2.0
 

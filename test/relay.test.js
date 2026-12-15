@@ -22,7 +22,7 @@ test("all 20 advisories fit in bounded receipts tied to the accepted candidate",
   assert.ok(messages.every((message) => message.length < 1500 && message.includes("c".repeat(12))))
   assert.deepEqual(messages.join("\n").match(/\[F\d+\]/g), advisories.map(({ id }) => `[${id}]`))
 })
-const config = { maxFixRounds: 3, maxDiffBytes: 100_000, fixer: true }
+const config = { maxFixRounds: 3, fixer: true }
 
 function envFor(ref, { checks, diff } = {}) {
   return {
@@ -390,22 +390,27 @@ test("a failing check becomes a blocker with output for the fixer", async () => 
   assert.equal(fixCount, 1)
 })
 
-test("a truncated diff is a blocker and blocks approval", async () => {
+test("a truncated diff stops before review or repair, with the size and failed checks", async () => {
   const ref = { tree: baseline.tree }
   await assert.rejects(
     runRelay({
       plan: singlePlan,
       baseline,
-      config: { ...config, maxFixRounds: 0 },
-      env: envFor(ref, { diff: () => ({ text: "cut", truncated: true, files: [] }) }),
+      config,
+      env: envFor(ref, {
+        diff: () => ({ text: "cut", truncated: true, files: [], bytes: 122719 }),
+        checks: () => [{ name: "test", ok: false, tail: "private" }],
+      }),
       ports: {
-        work: async () => {
+        work: async ({ kind }) => {
+          assert.equal(kind, "step")
           ref.tree = "tree1"
         },
-        review: async () => JSON.stringify({ verdict: "approve", findings: [] }),
+        review: async () => assert.fail("incomplete diff was sent for review"),
       },
     }),
-    (error) => error.code === "fix_exhausted",
+    error => error.code === "diff_truncated" && /122719.*test/.test(error.message) &&
+      !error.message.includes("private"),
   )
 })
 

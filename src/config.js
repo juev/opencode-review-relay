@@ -10,7 +10,7 @@ const OPTIONAL_ROLES = ["fixer"]
  * @typedef {{ worker: RoleModel, reviewer: RoleModel,
  *   fixer: RoleModel, checks: Check[] | "auto", approval: "command",
  *   stepChecks: Check[], prepare: Check[], generate: Check[], checkLog?: string,
- *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
+ *   maxFixRounds: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
  * @typedef {{name:string, command:string, timeoutMs?:number, kind?:string}} Check
  */
 
@@ -54,7 +54,6 @@ export function parseConfig(options) {
     stepChecks: raw.stepChecks === undefined ? [] : parseChecks(raw.stepChecks),
     checks,
     maxFixRounds: intOption(raw.maxFixRounds, "maxFixRounds", 3, 0, 10),
-    maxDiffBytes: intOption(raw.maxDiffBytes, "maxDiffBytes", 120_000, 4_000, 2_000_000),
     maxSteps: intOption(raw.maxSteps, "maxSteps", 12, 1, 30),
     maxParallel: intOption(raw.maxParallel, "maxParallel", 2, 1, 4),
     sessionTimeoutMs: intOption(raw.sessionTimeoutMs, "sessionTimeoutMs", 30 * 60 * 1000, 60_000, 2 * 60 * 60 * 1000),

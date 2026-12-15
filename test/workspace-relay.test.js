@@ -11,7 +11,7 @@ const steps = [
 ]
 const plan = { task: "add files", steps }
 const fenced = (steps) => `Proposed plan:\n\n\`\`\`relay-plan\n${JSON.stringify({ steps })}\n\`\`\``
-const config = { maxParallel: 2, maxFixRounds: 1, maxDiffBytes: 4000, fixer: true }
+const config = { maxParallel: 2, maxFixRounds: 1, fixer: true }
 
 const commit = "a".repeat(40)
 
@@ -114,6 +114,17 @@ test("independent Git stages are isolated and merged before required checks and 
   assert.ok([...f.stages.values()].every(({ disposed }) => disposed))
 })
 
+test("check log receipts can be collected separately from progress", async () => {
+  const f = fixture()
+  const logs = []
+  await runWorkspaceRelay({ ...f, plan, config, onCheckLog: text => logs.push(text), createHost(root) {
+    const host = f.createHost(root)
+    host.env.checks = async () => [{ name: "test", ok: true, logPath: "/checks/test.log" }]
+    return host
+  } })
+  assert.deepEqual(logs, ["relay: final test: pass; log /checks/test.log"])
+})
+
 test("unverified source stops before stage or agent dispatch", async () => {
   const f = fixture({ dirty: true })
   await assert.rejects(runWorkspaceRelay({ ...f, plan, config, createHost: () => assert.fail("dispatched host") }), /not clean/)
@@ -157,6 +168,28 @@ test("step checks include generated changes, repair failures and rerun before fi
   assert.deepEqual(calls, ["setup", "generate", "step", "generate", "step", "setup", "final"])
   assert.equal(f.reviewed[0][2], "base -> baseS1G")
   assert.equal(result.fixRounds, 1)
+})
+
+test("parallel steps, a dependent step and final review have independent repair budgets", async () => {
+  const f = fixture()
+  const result = await runWorkspaceRelay({ ...f, plan, config, createHost(root) {
+    let fixed = false
+    const host = f.createHost(root)
+    return {
+      ...host,
+      async work(input) {
+        if (input.kind === "fix") fixed = true
+        return host.work(input)
+      },
+      async review() {
+        return fixed ? '{"verdict":"approve"}' :
+          '{"verdict":"changes_requested","findings":[{"severity":"high","summary":"needs repair"}]}'
+      },
+    }
+  } })
+  assert.deepEqual(result.steps.map(step => step.fixes), [1, 1, 1])
+  assert.equal(result.fixRounds, 4)
+  assert.equal(f.stats().applied, "baseS1FS2FS3FF")
 })
 
 test("a missing or malformed reviewer verdict stops delivery after all siblings settle", async () => {

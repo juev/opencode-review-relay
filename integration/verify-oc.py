@@ -36,6 +36,7 @@ def scenario(mode='advisory', *, override=False):
     command = mode in ('command', 'command-reload', 'background')
     assert recovery or command or mode in ('initial','advisory','repair','check','manual','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
+    original = 'x' * 122719 + 'END_OF_ORIGINAL' if mode == 'command' else 'original'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
         try:
@@ -112,6 +113,8 @@ def scenario(mode='advisory', *, override=False):
                     assert stats.get('paused') and stats['writes_count'].get('flash-test') == 1
                 assert not any(s in history for s in ('WORKER_EXTENDED_TRACE', 'FIXER_EXTENDED_TRACE', 'RAW_TEST_COMMAND_OUTPUT'))
                 assert 'diff --git a/fixture.txt b/fixture.txt' in history
+                if mode == 'command':
+                    assert '-' + original in history and '+correct' in history, 'incomplete review prompt'
                 stats['review'] += 1
                 if workflow:
                     if 'Trace each acceptance criterion' in history and '+defective' in history:
@@ -146,6 +149,11 @@ def scenario(mode='advisory', *, override=False):
         plugin = {'package':str(PLUGIN),'options':opts}
         auto = mode in ('workflow', 'check')
         root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,None if auto or mode == 'localonly' else plugin)
+        if mode == 'command':
+            (root/'fixture.txt').write_text(original + '\n')
+            run('git','commit','-am','Large review baseline')
+        if mode == 'check':
+            env['TMPDIR'] = str(root.parent)
         global_rules = pathlib.Path(env['XDG_CONFIG_HOME'])/'opencode'
         global_rules.mkdir(parents=True)
         (global_rules/'AGENTS.md').write_text('GLOBAL_RELAY_RULE\n')
@@ -227,10 +235,10 @@ def scenario(mode='advisory', *, override=False):
             tree = run('git','write-tree').stdout.strip()
             assert tree == expected_tree(run, head_before, changes)
         assert not any(s in transcript for s in ('WORKER_EXTENDED_TRACE','FIXER_EXTENDED_TRACE','RAW_TEST_COMMAND_OUTPUT','diff --git'))
+        assert not any(s in transcript for s in ('relay: run started', 'relay: starting ', 'worker finished (tree', 'relay: S1 done', 'relay: staged reviewed changes'))
         if mode == 'dirty':
             assert 'Plan entry refused' in data['statuses'] and 'clean Git working tree' in data['statuses']
             assert not data['forms'] and not data['sessions'] and not httpd.requests
-            assert 'relay: run started' not in data['statuses']
             assert data['fixture'] == 'unstaged edit\n'
             assert (root/'fixture.txt').read_bytes() == b'unstaged edit\n'
             assert (root/'untracked.txt').read_bytes() == b'untracked edit\n'
@@ -238,13 +246,11 @@ def scenario(mode='advisory', *, override=False):
             print('PASS dirty checkout refusal before execution')
             return
         if mode == 'localonly':
-            assert 'relay: run started' in transcript and 'configure Relay globally' in data['statuses']
+            assert 'configure Relay globally' in data['statuses']
             assert not data['sessions'] and not stats['writes'] and not stats['review']
             print('PASS ignored-only plugin configuration refused before role dispatch:', 'explicit' if override else 'built-in')
             return
         assert not data['forms']
-        if not recovery and mode not in ('manual', 'stale', 'oldplan'):
-            assert transcript.count('relay: run started') == 1
         # Child sessions were created with deny-only role profiles; operator rules
         # (agent and policy) are still the base. Read the live sessions back.
         for child in data['sessions']:
@@ -266,10 +272,17 @@ def scenario(mode='advisory', *, override=False):
             assert not data['sessions'] and not stats['writes'] and stats['review'] == 0
             assert 'sol-route' not in stats['routes'] and 'relay: approved' not in data['statuses']
             assert data['fixture'] == ('original\n' if mode != 'stale' else 'new outside edit\n')
-            assert 'relay: run started' not in transcript
             print('PASS', mode + ' before dispatch')
             return
         assert 'relay: approved' in transcript if mode != 'check' else 'fix_exhausted' in transcript and 'relay: approved' not in transcript
+        if mode == 'check':
+            assert 'Draft saved' in data['statuses'] and 'PARENT_RESUMED' not in transcript
+            store, = root.parent.glob('relay-workspace-*/store.git')
+            assert str(store) in data['statuses']
+            assert run('git', '--git-dir', store, 'show', 'refs/relay/drafts/completed:fixture.txt').stdout == 'defective\n'
+        else:
+            reports = [m for m in data['messages'] if m.get('type') == 'synthetic' and 'relay: approved' in json.dumps(m)]
+            assert len(reports) == 1 and 'Relay staged the reviewed changes' in json.dumps(reports[0])
         if mode in ('advisory', 'decoy', 'workflow'):
             assert 'Advisory findings' in transcript
         if mode in ('repair', 'final'):

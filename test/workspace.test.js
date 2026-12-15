@@ -5,6 +5,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { openWorkspace } from "../src/core/workspace.js"
+import { runWorkspaceRelay } from "../src/core/workspace-relay.js"
 import { detectChecks } from "../src/core/auto-checks.js"
 
 Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
@@ -82,6 +83,83 @@ async function recover(workspace, tree, claim, parent) {
   if (parent) assert.equal(scratchGit("rev-parse", `${commit}^`), parent)
   return commit
 }
+
+for (const during of ["step", "final"]) {
+  test(`failed ${during} review retains recoverable drafts without touching the source`, async t => {
+    const { root, open } = await fixture(t)
+    const before = sourceState(root)
+    const workspace = await open()
+    const steps = ["S1", "S2"].map(id => ({ id, dependsOn: [] }))
+    const error = await runWorkspaceRelay({
+      workspace, plan: { steps }, config: { maxFixRounds: 1, fixer: true },
+      createHost: directory => ({
+        async work({ kind, step }) {
+          const file = step?.id === "S2" ? "b.txt" : "a.txt"
+          await write(directory, file, kind === "step" ? "worker\n" : "repair\n")
+        },
+        async review({ focus, steps }) {
+          const block = during === "step" ? steps[0].id === "S1" && focus === "code" : focus === "integration"
+          return block ? '{"verdict":"changes_requested","findings":[{"summary":"still broken"}]}' : '{"verdict":"approve"}'
+        },
+        env: { checks: async () => [{ name: "test", ok: true }] },
+      }),
+    }).then(() => assert.fail("unexpected approval"), e => e)
+    await workspace.dispose()
+    assert.deepEqual(sourceState(root), before)
+    assert.equal(error.code, "fix_exhausted")
+    assert.match(error.message, /still broken/)
+    const { objectStore, draftRef } = error.detail
+    const saved = (...args) => git(root, `--git-dir=${objectStore}`, ...args)
+    assert.equal(saved("show", `${draftRef}:a.txt`), "repair")
+    assert.equal(saved("rev-parse", "refs/relay/base"), before.head)
+    const refs = saved("for-each-ref", "--format=%(refname)", "refs/relay/drafts").split("\n")
+    assert.ok(refs.some(ref => saved("show", `${ref}:a.txt`) === "worker"))
+    assert.ok(refs.some(ref => saved("show", `${ref}:b.txt`) === "worker"))
+    assert.equal(saved("for-each-ref", "refs/relay/approved"), "")
+    assert.match(error.message, /git .*diff --binary refs\/relay\/base refs\/relay\/drafts\//)
+  })
+}
+
+test("review receives a patch larger than the old Git capture buffer intact", async t => {
+  const { open } = await fixture(t)
+  const workspace = await open()
+  const text = "x".repeat(8 * 1024 * 1024) + "конец\n"
+  const tree = await candidate(workspace, stage => write(stage, "a.txt", text))
+  const diff = await workspace.diff(workspace.baseline, tree)
+  assert.ok(diff.text.endsWith(`+${text}`))
+})
+
+test("a reviewer context error retains both steps after one complete integration request", async t => {
+  const { root, open } = await fixture(t)
+  const workspace = await open()
+  const before = sourceState(root)
+  const text = "change".repeat(11_000)
+  const requests = []
+  const error = await runWorkspaceRelay({
+    workspace, plan: { steps: ["a", "b"].map(id => ({ id, dependsOn: [] })) },
+    config: { maxFixRounds: 3, fixer: true },
+    createHost: directory => ({
+      work: ({ step }) => write(directory, `${step.id}.txt`, `${text}${step.id}\n`),
+      review: async ({ focus, diff }) => {
+        if (focus === "integration") {
+          requests.push(diff)
+          throw new Error("context length exceeded")
+        }
+        return '{"verdict":"approve"}'
+      },
+      env: { checks: async () => [{ name: "test", ok: true }] },
+    }),
+  }).then(() => assert.fail("unexpected approval"), e => e)
+  await workspace.dispose()
+  assert.equal(requests.length, 1)
+  assert.match(error.message, /context length exceeded/)
+  assert.deepEqual(sourceState(root), before)
+  const { objectStore, draftRef } = error.detail
+  for (const id of ["a", "b"]) {
+    assert.ok(requests[0].includes(`+${text}${id}\n`))
+    assert.equal(git(root, `--git-dir=${objectStore}`, "show", `${draftRef}:${id}.txt`), text + id)
+  }
+})
 
 test("automatic checks read committed blobs, not ignored files, later edits or symlinks", async (t) => {
   const f = await fixture(t)
@@ -545,8 +623,8 @@ test("parallel stages compose disjoint edits and reject incompatible overlaps", 
   await write(stage.root, "c.txt", "dependent\n")
   const reviewed = await stage.tree()
   await stage.dispose()
-  const diff = await workspace.diff(workspace.baseline, reviewed, 20)
-  assert.equal(diff.truncated, true)
+  const diff = await workspace.diff(workspace.baseline, reviewed)
+  assert.match(diff.text, /\+dependent/)
   assert.deepEqual(diff.files.map(({ path }) => path), ["a.txt", "b.txt", "c.txt"])
   await workspace.apply(reviewed)
   assert.equal(await read(root, "a.txt"), "reviewed\n")

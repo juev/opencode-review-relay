@@ -19,12 +19,11 @@ import { advisoryFindings, blockingFindings, combineReviews } from "./review.js"
  *   baseline: { commit: string, tree: string },
  *   initialCandidate?: string,
  *   checksRequired?: boolean,
- *   claimFix?: () => boolean,
  *   config: import("../config.js").RelayConfig,
  *   env: {
  *     tree(baseTree: string): Promise<string>,
  *     generate?(): Promise<void>,
- *     snapshot(input: { baseTree: string, maxBytes: number }): Promise<{ tree: string, diff: { text: string, truncated: boolean, files: Array<{ status: string, path: string }> } }>,
+ *     snapshot(input: { baseTree: string }): Promise<{ tree: string, diff: { text: string, truncated: boolean, bytes?: number, files: Array<{ status: string, path: string }> } }>,
  *     checks(): Promise<Array<{ name: string, ok: boolean, tail: string }>>,
  *   },
  *   ports: {
@@ -35,7 +34,7 @@ import { advisoryFindings, blockingFindings, combineReviews } from "./review.js"
  * }} input
  */
 export async function runRelay(input) {
-  const { plan, baseline, config, env, ports, initialCandidate, checksRequired = true, claimFix } = input
+  const { plan, baseline, config, env, ports, initialCandidate, checksRequired = true } = input
   const note = ports.note ?? (() => {})
 
   /** @type {RelayStep[]} */
@@ -70,17 +69,22 @@ export async function runRelay(input) {
     return results
   }
 
-  const runReview = async () => {
+  const runReview = async (label, checks) => {
     await assertTree(candidate, "before review")
-    const snapshot = await env.snapshot({ baseTree: baseline.tree, maxBytes: config.maxDiffBytes })
+    const snapshot = await env.snapshot({ baseTree: baseline.tree })
     if (snapshot.tree !== candidate) {
       throw new RelayError("stale_tree", "the candidate changed before the reviewer ran")
+    }
+    if (snapshot.diff.truncated) {
+      const size = snapshot.diff.bytes == null ? "" : ` (${snapshot.diff.bytes} bytes)`
+      const failed = checks.filter(check => !check.ok).map(check => check.name)
+      fail("diff_truncated", `${label}: the snapshot contains an incomplete diff${size}.` +
+        (failed.length ? ` Failed checks: ${failed.join(", ")}.` : ""))
     }
     const request = {
       plan,
       steps: steps.filter((step) => step.status !== "pending"),
       diff: snapshot.diff.text,
-      truncated: snapshot.diff.truncated,
       files: snapshot.diff.files,
     }
     const focuses = initialCandidate ? ["integration"] : ["requirements", "code"]
@@ -98,13 +102,13 @@ export async function runRelay(input) {
     return { review, truncated: snapshot.diff.truncated }
   }
 
-  const observe = async () => {
+  const observe = async (label) => {
     const checks = checksRequired ? await runChecks() : []
-    const { review, truncated } = await runReview()
+    const { review, truncated } = await runReview(label, checks)
     return { checks, review, truncated }
   }
 
-  const blockersFor = (review, checks, truncated, includeChecks) => {
+  const blockersFor = (review, checks, includeChecks) => {
     /** @type {Blocker[]} */
     const blockers = blockingFindings(review).map((finding) => ({
       id: finding.id,
@@ -125,21 +129,14 @@ export async function runRelay(input) {
           })
         })
     }
-    if (truncated) {
-      blockers.push({
-        id: "D1",
-        kind: "diff",
-        summary: "the cumulative diff exceeds maxDiffBytes and was truncated",
-      })
-    }
     return blockers
   }
 
   const repair = async (step, { includeChecks = true } = {}) => {
     const label = step?.id ?? "final"
-    let outcome = await observe()
+    let outcome = await observe(label)
     while (true) {
-      const blockers = blockersFor(outcome.review, outcome.checks, outcome.truncated, includeChecks)
+      const blockers = blockersFor(outcome.review, outcome.checks, includeChecks)
       if (blockers.length === 0) return outcome
       const advisoryCount = advisoryFindings(outcome.review).length
       note(
@@ -150,13 +147,13 @@ export async function runRelay(input) {
       if (!config.fixer) {
         fail("fixer_not_configured", `${label}: ${blockers.length} blocker(s) but no fixer role is configured`)
       }
-      if (fixRounds >= config.maxFixRounds) {
-        fail("fix_exhausted", `${label}: fix budget of ${config.maxFixRounds} exhausted`, {
+      if ((step?.fixes ?? fixRounds) >= config.maxFixRounds) {
+        const reasons = blockers.slice(0, 3).map(b => oneLine(b.summary, 160)).join("; ")
+        fail("fix_exhausted", `${label}: fix budget of ${config.maxFixRounds} exhausted. ${reasons}`, {
           blockers: blockers.map((blocker) => blocker.id),
         })
       }
       const before = await assertTree(candidate, "before the fixer ran")
-      if (claimFix && !claimFix()) fail("fix_exhausted", "the relay used all available fix rounds")
       await ports.work({
         kind: "fix",
         step,
@@ -174,7 +171,7 @@ export async function runRelay(input) {
       if (step) step.fixes += 1
       const round = step ? step.fixes : fixRounds
       note(`relay: ${label} fix ${round} applied`, `${label} · Fix ${round} applied`)
-      outcome = await observe()
+      outcome = await observe(label)
     }
   }
 

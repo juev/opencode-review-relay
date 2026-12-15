@@ -19,7 +19,7 @@ test("minimal valid options get documented defaults", () => {
   assert.equal(config.planner, undefined)
   assert.deepEqual(config.fixer, { provider: "flash", model: "flash-2" })
   assert.equal(config.maxFixRounds, 3)
-  assert.equal(config.maxDiffBytes, 120_000)
+  assert.deepEqual(parseConfig({ ...base, maxDiffBytes: 4000 }), config)
   assert.equal(config.maxSteps, 12)
   assert.equal(config.maxParallel, 2)
   assert.equal(config.sessionTimeoutMs, 1_800_000)
@@ -59,7 +59,6 @@ test("invalid options fail closed", () => {
   assert.throws(() => parseConfig({ ...base, checks: [] }), /non-empty array/)
   assert.throws(() => parseConfig({ ...base, checks: [{ name: "a", command: "true" }, { name: "a", command: "true" }] }), /duplicate/)
   assert.throws(() => parseConfig({ ...base, maxFixRounds: 99 }), /maxFixRounds/)
-  assert.throws(() => parseConfig({ ...base, maxDiffBytes: 100 }), /maxDiffBytes/)
   assert.throws(() => parseConfig({ ...base, maxParallel: 5 }), /maxParallel/)
   for (const invalid of [
     { roles: { ...base.roles, reviewer: { ...base.roles.reviewer, agent: "" } } }, { checkLog: "./check-log.mjs" },
