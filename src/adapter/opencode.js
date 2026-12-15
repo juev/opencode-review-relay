@@ -3,6 +3,7 @@
  * permissions, stateless generation, synthetic messages and Git process calls.
  */
 
+import { isDeepStrictEqual } from "node:util"
 import { runChecks } from "../core/checks.js"
 import { diffTrees, worktreeTree } from "../core/git.js"
 import { capturedRulesBlock, CAPTURED_RULES_KEY } from "./opencode-rules.js"
@@ -48,6 +49,67 @@ export const REVIEWER_PERMISSIONS = Object.freeze([
   { action: "edit", resource: "*", effect: "deny" },
   ...STAGE_GUARDRAILS,
 ])
+
+const ROLE_SYSTEM = {
+  worker: "You are the Relay worker. Implement the approved step and any requested repairs within its scope.",
+  reviewer: "You are the independent Relay reviewer. Inspect the candidate without editing it and return the requested JSON verdict.",
+  fixer: "You are the Relay fixer. Resolve the specified blockers without changing the approved scope or acceptance criteria.",
+}
+
+function rolePermissions(role) {
+  return role === "reviewer" ? REVIEWER_PERMISSIONS : WRITER_PERMISSIONS
+}
+
+export function registerRoleAgents(editor, defaultID) {
+  const base = editor.get(defaultID)
+  if (!base) return
+  for (const [role, system] of Object.entries(ROLE_SYSTEM)) {
+    const id = `relay-${role}`
+    if (editor.get(id)) continue
+    editor.update(id, (agent) => {
+      agent.mode = "primary"
+      agent.hidden = true
+      agent.system = system
+      agent.permissions = [...base.permissions, ...rolePermissions(role)]
+    })
+  }
+}
+
+// OpenCode loads a separate module per directory in one JS realm. Profiles alone do not prove hooks are active.
+const active = Symbol.for("opencode-review-relay.activeLocations")
+export const ACTIVE_LOCATIONS = globalThis[active] ??= new Map()
+
+async function sessionPermissions(ctx, location, id, role, custom) {
+  // A new worktree can report an empty registry until its plugins finish loading.
+  const deadline = Date.now() + 15_000
+  do {
+    const { data } = await ctx.agent.list({ location })
+    const agent = data.find((item) => item.id === id)
+    if (agent && ACTIVE_LOCATIONS.has(location.directory)) {
+      const limits = rolePermissions(role)
+      const stage = custom ? agent.permissions : data[0].permissions
+      if (!custom && (!agent.hidden || agent.mode !== "primary" || agent.system !== ROLE_SYSTEM[role] ||
+          !isDeepStrictEqual(agent.permissions, [...stage, ...limits]))) break
+      // Ignored project rules may be absent in the stage. Never replay allows over its policy.
+      const original = (await ctx.agent.list({})).data
+      const source = custom ? original.find((item) => item.id === id)?.permissions : original[0]?.permissions
+      if (!source) break
+      const extra = []
+      let index = 0
+      for (const rule of source) {
+        if (isDeepStrictEqual(rule, stage[index])) index++
+        else extra.push(rule)
+      }
+      if (index !== stage.length || extra.some((rule) => rule.effect !== "deny")) break
+      return [...extra, ...limits]
+    }
+    await sleep(50)
+  } while (Date.now() < deadline)
+  throw new RelayError(
+    "agent_mismatch",
+    `Cannot verify ${id} or its permissions in the worktree. Check for conflicting profiles and rules; configure Relay globally or in a tracked project config.`,
+  )
+}
 
 const MAX_ASSISTANT_TEXT = 200_000
 // Session instruction entries are stored per session; 2.5.1 rejects values over
@@ -130,24 +192,27 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
    * @returns {Promise<string>}
    */
   const runSession = async ({ role, title, prompt, metadata }) => {
-    const profile = config[role]
-    sessionRound += 1
-    const permissions = role === "reviewer" ? REVIEWER_PERMISSIONS : WRITER_PERMISSIONS
     const resume = role === "fixer" && metadata?.step && author?.step === metadata.step
-    const session = resume ? author.session : await ctx.session.create({
+    const sessionRole = resume ? "worker" : role
+    const profile = config[sessionRole]
+    const agent = profile.agent ?? `relay-${sessionRole}`
+    const location = { directory: repoRoot }
+    const permissions = await sessionPermissions(ctx, location, agent, sessionRole, !!profile.agent)
+    sessionRound += 1
+    const session = resume ? await ctx.session.get({ sessionID: author.session.id }) : await ctx.session.create({
       // A native parentID forwards the whole final answer and wakes the parent.
       title,
-      ...(profile.agent && { agent: profile.agent }),
+      agent,
       model: modelFor(role, profile),
       // Role sessions must run in the actual checkout (or stage worktree), not
       // in the parent's metadata only. This anchors review scope and tools.
-      location: { directory: repoRoot },
+      location,
       permissions,
       metadata: { relay: { role, parentSessionID, round: sessionRound, ...metadata } },
     })
-    if (!resume && profile.agent && session.agent !== profile.agent) {
-      await removeSession(session)
-      throw new RelayError("agent_mismatch", `OpenCode did not select ${profile.agent} for ${role}`)
+    if (session.agent !== agent || (resume && !isDeepStrictEqual(session.permissions, permissions))) {
+      if (!resume) await removeSession(session)
+      throw new RelayError("agent_mismatch", `OpenCode did not retain ${agent} and its permissions for ${role}`)
     }
     // The context hook strips the stage's own instruction files for this
     // session; the entry above supplies the approved Plan rules once.

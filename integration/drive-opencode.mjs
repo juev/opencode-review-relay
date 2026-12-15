@@ -33,7 +33,7 @@ const pluginActive = async () => {
   }
 };
 async function until(get, name) {
-  const stop = Date.now() + 16_000;
+  const stop = Date.now() + (mode === 'localonly' ? 25_000 : 16_000);
   while (Date.now() < stop) {
     const data = await get();
     if (data) return data;
@@ -60,6 +60,20 @@ const loadedPlugin = await until(pluginActive, 'relay plugin listing');
 if (loadedPlugin.state?.status !== 'active') {
   throw new Error(`relay plugin is not active: ${JSON.stringify(loadedPlugin)}`);
 }
+const agents = await until(async () => {
+  const { data } = await client.agent.list({ location: { directory } }, call);
+  return data.some(a => a.id === 'relay-reviewer') && data;
+}, 'Relay agent registration');
+for (const id of ['relay-worker', 'relay-fixer', 'relay-reviewer']) {
+  const agent = agents.find(a => a.id === id);
+  if (!agent?.hidden) throw new Error(`Missing hidden profile: ${id}`);
+  if (['final', 'repair'].includes(mode) && !agent.permissions.some(r => r.action === 'glob' && r.effect === 'deny')) {
+    throw new Error(`Missing Build denial: ${id}`);
+  }
+}
+const visible = agents.filter(a => a.mode !== 'subagent' && !a.hidden).map(a => a.id).sort();
+const expected = mode === 'workflow' ? ['author', 'build', 'inspector', 'plan'] : ['build', 'plan'];
+if (visible.join() !== expected.join()) throw new Error(`Unexpected agent switcher: ${visible}`);
 ({ id: sessionID } = await client.session.create({ location: { directory }, title: 'Relay parent', agent: 'build' }, call));
 if (mode === 'dirty') {
   await switchTo('plan');

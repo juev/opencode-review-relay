@@ -12,9 +12,9 @@
       "package": "opencode-review-relay",
       "options": {
         "roles": {
-          // Add "agent": "<profile-id>" to select a global OpenCode profile.
+          // Hidden Relay profiles are built in. Set "agent" only to use a custom profile.
           "worker": { "provider": "flash", "model": "flash-2" },
-          // Optional. Fresh fixes inherit the worker profile if omitted.
+          // Optional. Defaults to the worker model and any explicit worker agent.
           "fixer": { "provider": "flash", "model": "flash-2-fix" },
           "reviewer": { "provider": "sol", "model": "sol-1" }
         },
