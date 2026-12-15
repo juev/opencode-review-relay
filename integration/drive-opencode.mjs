@@ -15,7 +15,13 @@ const inbox = async () => (await client.session.inbox.list({ sessionID }, call))
 const statuses = async () => (await inbox()).join('\n');
 async function output() {
   const all = await client.session.list({}, call);
-  console.log(JSON.stringify({ messages: await messages(), statuses: await statuses(), fixture: fixture(), forms: (await approvalForms()).map(f => f.id), sessions: (all.data ?? all.items ?? all).filter(s => s.metadata?.relay?.parentSessionID === sessionID) }));
+  const sessions = (all.data ?? all.items ?? all).filter(s => s.metadata?.relay?.parentSessionID === sessionID);
+  const author = sessions.find(s => s.metadata.relay.role === 'worker');
+  const turns = mode === 'workflow' && author
+    ? (await client.message.list({ sessionID: author.id, limit: 100 }, call)).data
+        .filter(m => m.type === 'user').map(m => m.metadata?.relay?.phase)
+    : [];
+  console.log(JSON.stringify({ messages: await messages(), statuses: await statuses(), fixture: fixture(), forms: (await approvalForms()).map(f => f.id), sessions, turns }));
 }
 const pluginActive = async () => {
   try {

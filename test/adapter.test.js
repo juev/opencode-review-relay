@@ -118,9 +118,19 @@ test("only the first step repair reuses its author; later and final fixes use fr
   await host.work({ ...input, kind: "fix" })
   await host.work({ ...input, kind: "fix", step: null })
   await host.dispose()
+  assert.deepEqual(fake.prompts.map((p) => p.metadata?.relay?.phase), ["work", "fix", "fix", "fix"])
   assert.deepEqual(fake.prompts.map((p) => p.sessionID), ["ses_1", "ses_1", "ses_2", "ses_3"])
   assert.deepEqual(fake.entries.map((e) => e.sessionID), ["ses_1", "ses_2", "ses_3"])
   assert.deepEqual(fake.removed.map((s) => s.sessionID), ["ses_1", "ses_2", "ses_3"])
+})
+
+test("parallel reviews retain the step, integration is not attributed to the last step", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  for (const focus of ["requirements", "code", "integration"]) {
+    await host.review({ focus, plan: { task: "t" }, steps: [step], diff: "", files: [] })
+  }
+  assert.deepEqual(fake.prompts.map((p) => p.metadata?.relay?.step), ["S1", "S1", null])
 })
 
 test("role profiles only deny, so operator denials are never overridden", () => {
