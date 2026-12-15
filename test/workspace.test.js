@@ -34,6 +34,20 @@ async function fixture(t, initialize = true, format = "sha1") {
   } }
 }
 
+test("snapshot accepts a 128 MiB file and still enforces both size limits", async (t) => {
+  const { open } = await fixture(t)
+  const stage = await (await open()).stage()
+  const limit = 128 * 1024 * 1024
+  const resize = (name, bytes) => fs.truncate(path.join(stage.root, name), bytes)
+  await resize("a.txt", limit)
+  await stage.tree()
+  await resize("a.txt", limit + 1)
+  await assert.rejects(stage.tree(), /file a.txt exceeds 134217728 bytes/)
+  await resize("a.txt", limit)
+  await resize("b.txt", limit)
+  await assert.rejects(stage.tree(), /snapshot exceeds 268435456 bytes/)
+})
+
 async function candidate(workspace, edit = (root) => write(root, "a.txt", "reviewed\n")) {
   const stage = await workspace.stage()
   try {

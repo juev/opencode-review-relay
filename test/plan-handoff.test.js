@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -508,6 +508,81 @@ test("the Plan-only hook appends the shared contract and leaves other agents alo
   const buildInput = { agent: "build", system: [] }
   await h.hooks[0](buildInput)
   assert.equal(buildInput.system.length, 0)
+})
+
+async function initialPlan(t, overrides = {}) {
+  const h = await harness(t, {
+    messages: [{ id: "first", type: "user", text: "Add the v2 marker", time: { created: 1001 } }],
+    sessionInfo: { agent: PLAN_AGENT },
+    ...overrides,
+  })
+  t.after(h.cleanup)
+  await h.planRequest()
+  h.transcript.push(planAssistant("answer", planText))
+  return h
+}
+
+test("direct Plan start binds the first prompt before the response and runs only on confirmation", async (t) => {
+  const h = await initialPlan(t)
+  assert.equal(h.workspaces, 1)
+  h.transcript.push({ id: "second", type: "user", text: "Refine the plan" })
+  await h.planRequest()
+  h.transcript.push(planAssistant("updated", planText))
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.forms.length === 1, "initial Plan approval")
+  assert.equal(h.workspaces, 1)
+  assert.equal(h.forms[0].metadata.relay.entryID, "first")
+  assert.equal(h.forms[0].metadata.relay.messageID, "updated")
+  assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
+  assert.equal(h.runs.length, 0)
+  h.reply("form_1", "run")
+  await waitFor(() => h.runs.length === 1, "confirmed initial Plan")
+})
+
+test("direct Plan start refuses edits during planning and never reuses the plan on re-entry", async (t) => {
+  const h = await initialPlan(t)
+  await writeFile(path.join(h.root, "outside.txt"), "outside\n")
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(s => s.text.includes("source changed since Plan")), "source refusal")
+  await unlink(path.join(h.root, "outside.txt"))
+  h.select(PLAN_AGENT, "build")
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(s => s.text.includes("no complete machine-readable plan")), "empty re-entry")
+  assert.equal(h.forms.length, 0)
+  assert.equal(h.runs.length, 0)
+})
+
+test("direct Plan start still requires live creation proof", async (t) => {
+  const h = await initialPlan(t, { creationEvent: false })
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(s => s.text.includes("no live session creation event")), "creation refusal")
+  assert.equal(h.forms.length, 0)
+  assert.equal(h.runs.length, 0)
+})
+
+test("a superseded direct Plan entry cannot be confirmed even before its switch event arrives", async (t) => {
+  const h = await initialPlan(t)
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.forms.length === 1, "initial Plan approval")
+  h.recordSwitch(PLAN_AGENT, "build")
+  h.reply("form_1", "run")
+  await waitFor(() => h.synthetics.some(s => s.text.includes("stale_plan_entry")), "stale entry")
+  assert.equal(h.runs.length, 0)
+})
+
+test("only the owning Location reports a missing Plan snapshot", async (t) => {
+  const h = await harness(t, { creationEvent: false })
+  t.after(h.cleanup)
+  h.channel.push({
+    type: "session.agent.selected",
+    location: { directory: `${h.root}-other` },
+    data: { sessionID: "other", agent: "build", previous: PLAN_AGENT },
+  })
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(s => s.text.includes("no source snapshot")), "missing snapshot")
+  assert.deepEqual(h.synthetics.map(s => s.sessionID), ["parent"])
+  assert.equal(h.workspaces, 0)
+  assert.equal(h.forms.length, 0)
 })
 
 test("leaving Plan only offers a bound form; switching away never executes", async (t) => {

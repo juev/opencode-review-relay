@@ -123,9 +123,8 @@ function chronological(messages) {
 }
 
 /**
- * The current Plan entry is the newest native agent switch to Plan. A handoff
- * is never valid without one: a plan from an earlier Plan session must not be
- * resumed just because no new plan was produced.
+ * Only explicit switches can be recovered from history. A direct start
+ * requires a separate binding made before the first Plan response.
  * @param {any[]} messages chronological
  * @returns {any | null}
  */
@@ -163,7 +162,7 @@ function taskBefore(messages, index, entryIndex) {
  * invalidates the handoff instead of falling back to an older plan.
  *
  * @param {any[]} messages
- * @param {{ maxSteps?: number, entry?: { messageID?: string | null } | null, requireExit?: boolean }} [options]
+ * @param {{ maxSteps?: number, entry?: { messageID?: string | null, initial?: boolean } | null, requireExit?: boolean }} [options]
  * @returns {{ messageID: string, entryID: string, text: string, task: string, plan: any, planHash: string } | null}
  */
 export function selectNativePlan(messages, options = {}) {
@@ -174,6 +173,7 @@ export function selectNativePlan(messages, options = {}) {
   let entryIndex = -1
   const explicitEntry = Object.prototype.hasOwnProperty.call(options, "entry")
   const entryID = options.entry?.messageID
+  const initial = options.entry?.initial === true
   if (entryID) {
     entryIndex = ordered.findIndex((message) => message?.id === entryID)
     if (entryIndex < 0) {
@@ -182,7 +182,11 @@ export function selectNativePlan(messages, options = {}) {
         "the current Plan entry is no longer in the transcript; re-enter Plan and ask for a fresh plan",
       )
     }
-    if (ordered[entryIndex]?.type !== "agent-switched" || ordered[entryIndex]?.agent !== PLAN_AGENT) {
+    if (initial) {
+      if (entryIndex !== 0 || ordered[0].type !== "user" || planEntryOf(ordered)) {
+        throw new RelayError("stale_plan_entry", "the initial Plan prompt was replaced or superseded")
+      }
+    } else if (ordered[entryIndex]?.type !== "agent-switched" || ordered[entryIndex]?.agent !== PLAN_AGENT) {
       throw new RelayError("stale_plan_entry", "the bound Plan entry is not a native switch to Plan")
     }
   } else if (explicitEntry) {
@@ -215,7 +219,8 @@ export function selectNativePlan(messages, options = {}) {
     const text = assistantText(message)
     if (!text || !PLAN_FENCE.test(text)) continue
     if (exitAt !== undefined && message.time.completed >= exitAt) return null
-    const task = taskBefore(ordered, index, entryIndex)
+    // At direct startup the entry is itself the first eligible task.
+    const task = taskBefore(ordered, index, initial ? entryIndex - 1 : entryIndex)
     if (!task) {
       throw new RelayError(
         "invalid_plan",
@@ -930,8 +935,7 @@ export function createDefinition(dependencies = {}) {
         return null
       }
 
-      /** @param {any} state */
-      const enterPlan = async (state) => {
+      const enterPlan = async (state, initialPromptID) => {
         if (state.running) {
           // The relay owns the working tree; a native switch must not discard it.
           return
@@ -943,7 +947,9 @@ export function createDefinition(dependencies = {}) {
         const previousEntryID = state.planEntry?.messageID ?? state.lastEntryID
         state.planEntry = null
         await disposeWorkspace(state)
-        const entry = await bindPlanEntry(state, previousEntryID ?? null)
+        const entry = initialPromptID
+          ? { messageID: initialPromptID, initial: true }
+          : await bindPlanEntry(state, previousEntryID ?? null)
         if (!entry) {
           await notify(
             ctx,
@@ -1234,8 +1240,18 @@ export function createDefinition(dependencies = {}) {
        * @param {any} state
        */
       const leavePlan = async (state) => {
+        const observed = state.inPlan
         state.inPlan = false
-        if (disposed || state.pending || state.running || state.deferred || !state.planEntry) return
+        if (disposed || state.pending || state.running || state.deferred) return
+        if (!state.planEntry) {
+          // enterPlan already reported any failure to bind or verify a snapshot.
+          if (!observed) {
+            const reason = configError ? errorLine(configError) :
+              "relay: no source snapshot for this Plan session. Start a fresh session in Plan and ask for a new plan."
+            await notify(ctx, state.sessionID, reason)
+          }
+          return
+        }
         let info
         try {
           info = await ctx.session.get({ sessionID: state.sessionID })
@@ -1543,6 +1559,8 @@ export function createDefinition(dependencies = {}) {
         if (info?.parentID || info?.metadata?.relay?.parentSessionID) return
 
         const directory = event?.location?.directory ?? info?.location?.directory ?? ctx.location.directory
+        // Other loaded Locations may receive this exit without the context hook.
+        if (!sameDirectory(directory, ctx.location.directory) && !sessions.has(sessionID)) return
         const state = stateFor(sessionID, directory)
         let previous = data.previous ?? state.currentAgent
         if (previous === undefined && data.agent !== PLAN_AGENT) {
@@ -1770,6 +1788,22 @@ export function createDefinition(dependencies = {}) {
 
       const enqueue = (task) => {
         chain = chain.then(task).catch((error) => log("event handling failed", error))
+        return chain
+      }
+
+      // OpenCode 2.5.1 writes no switch message when a session starts in Plan.
+      // Serialize the first request with switch events. A snapshot can precede
+      // session.created delivery, but verifyProvenance still requires live proof.
+      const bindInitialPlan = async (sessionID, promptID) => {
+        if (disposed || sessions.has(sessionID)) return
+        const info = await ctx.session.get({ sessionID })
+        if (info?.agent !== PLAN_AGENT || info.parentID || info.metadata?.relay?.parentSessionID) return
+        if (!sameDirectory(info.location?.directory, ctx.location.directory)) return
+        const messages = await ctx.session.context({ sessionID })
+        if (messages.length !== 1 || messages[0].type !== "user" || messages[0].id !== promptID) return
+        const state = stateFor(sessionID, ctx.location.directory)
+        state.currentAgent = PLAN_AGENT
+        await enterPlan(state, promptID)
       }
 
       // Register the Plan-only contract before subscribing: the next Plan turn
@@ -1869,7 +1903,10 @@ export function createDefinition(dependencies = {}) {
               return
             }
 
-            if (typeof input.sessionID === "string") noteProvenance(input.sessionID, input)
+            const sessionID = input.sessionID
+            const prior = provenance.get(sessionID)
+            const firstRequest = !prior?.cwd && !prior?.pending && !prior?.invalid
+            if (typeof sessionID === "string") noteProvenance(sessionID, input)
 
             if (input.agent !== PLAN_AGENT || !Array.isArray(input.system)) return
 
@@ -1878,6 +1915,9 @@ export function createDefinition(dependencies = {}) {
             // guidance the planner read through native reads. It is bound to
             // the request's anchor and tail, never to "the latest Plan turn".
             const captured = captureRequestPolicy({ system: input.system, messages: input.messages })
+            if (firstRequest && typeof sessionID === "string" && captured.anchorID && !provenance.get(sessionID)?.invalid) {
+              await enqueue(() => bindInitialPlan(sessionID, captured.anchorID))
+            }
             let gaps = []
             try {
               gaps = await ruleDiscoveryGaps({
@@ -1890,7 +1930,6 @@ export function createDefinition(dependencies = {}) {
             } catch (error) {
               gaps = [{ path: String(ctx.location?.directory ?? ""), reason: `cannot verify instruction discovery: ${error?.message ?? error}` }]
             }
-            const sessionID = input.sessionID
             if (typeof sessionID === "string") {
               const list = planRules.get(sessionID) ?? []
               const entryID = sessions.get(sessionID)?.planEntry?.messageID
