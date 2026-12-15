@@ -72,6 +72,23 @@ export function registerRoleAgents(editor, defaultID) {
 const active = Symbol.for("opencode-review-relay.activeLocations")
 export const ACTIVE_LOCATIONS = globalThis[active] ??= new Map()
 
+// The stage receives the idle hook; the parent is waiting in a different plugin instance.
+const turns = Symbol.for("opencode-review-relay.roleTurns")
+const roleTurns = globalThis[turns] ??= new Map()
+
+export async function observeRoleIdle({ sessionID, background }) {
+  const turn = roleTurns.get(sessionID)
+  if (!turn) return
+  turn.observed = true
+  // Only jobs owned by this session wake it for another model response.
+  if (background.some(job => job.sessionID === sessionID)) {
+    turn.pending ??= Promise.withResolvers()
+  } else {
+    turn.pending?.resolve()
+    turn.pending = null
+  }
+}
+
 async function sessionPermissions(ctx, location, id, role, custom) {
   // A new worktree can report an empty registry until its plugins finish loading.
   const deadline = Date.now() + 15_000
@@ -116,9 +133,10 @@ const MAX_RULES_BYTES = 200_000
  *   parentSessionID: string,
  *   repoRoot: string,
  *   rules?: string,
+ *   stepIDs?: string[],
  * }} input
  */
-export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rules = "" }) {
+export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rules = "", stepIDs = [] }) {
   let sessionRound = 0
   let author
   /**
@@ -160,7 +178,7 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
    */
   const notify = async (text) => {
     try {
-      await ctx.session.synthetic({ sessionID: parentSessionID, text, description: "review relay", resume: false })
+      await ctx.session.synthetic({ sessionID: parentSessionID, text, description: "Relay · Status", resume: false })
     } catch (error) {
       console.warn(`relay: could not post status to the parent session: ${error?.message ?? error}`)
     }
@@ -185,6 +203,9 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
    * @returns {Promise<string>}
    */
   const runSession = async ({ role, title, prompt, metadata }) => {
+    // Each stage sees a one-step plan. Use the original order even for parallel work.
+    const position = stepIDs.indexOf(metadata?.step) + 1
+    if (position) metadata = { ...metadata, position, total: stepIDs.length }
     const resume = role === "fixer" && metadata?.step && author?.step === metadata.step
     const sessionRole = resume ? "worker" : role
     const profile = config[sessionRole]
@@ -215,18 +236,21 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     // tools may touch; register it before the first request can emit a tool
     // call. `execute.before` consults this map.
     registerRoleStage(session.id, repoRoot, sessionRole)
+    const turn = { observed: false, pending: null }
+    roleTurns.set(session.id, turn)
     let completed = false
     try {
       // Tag this turn, not the session: repairs reuse authors and retained sessions accept manual prompts.
       const inbox = await ctx.session.prompt({
         sessionID: session.id, text: prompt, delivery: "queue", metadata: { relay: metadata },
       })
-      await waitForIdle(session.id)
+      await waitForIdle(session.id, turn)
       const messages = await ctx.session.context({ sessionID: session.id })
       const text = await readFinalAssistant(messages, inbox?.id, session.id)
       completed = true
       return text
     } finally {
+      roleTurns.delete(session.id)
       // Tool calls are over once the session settled; a timed-out session keeps
       // its stage registration so a late call still cannot escape the stage.
       if (completed) forgetRoleStage(session.id)
@@ -236,25 +260,23 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     }
   }
 
-  /**
-   * @param {string} sessionID
-   */
-  const waitForIdle = async (sessionID) => {
+  const waitForIdle = async (sessionID, turn) => {
     let timer
-    const waiting = ctx.session.wait({ sessionID })
-    // Keep a rejection handler attached: if the timeout wins the race, a later
-    // rejection from `wait` must not become an unhandled rejection.
-    waiting.catch(() => {})
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new RelayError("session_timeout", `session did not finish within ${config.sessionTimeoutMs} ms`)),
+        config.sessionTimeoutMs,
+      )
+    })
     try {
-      await Promise.race([
-        waiting,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new RelayError("session_timeout", `session did not go idle within ${config.sessionTimeoutMs} ms`)),
-            config.sessionTimeoutMs,
-          )
-        }),
-      ])
+      while (true) {
+        await Promise.race([ctx.session.wait({ sessionID }), timeout])
+        if (!turn.observed) throw new RelayError("incomplete_result", "role stopped without a normal idle event")
+        if (!turn.pending) return
+        // The hook runs *before* idle. Wait again after the continuation to
+        // let OpenCode commit the response and finish any newly admitted work.
+        await Promise.race([turn.pending.promise, timeout])
+      }
     } catch (error) {
       await ctx.session.interrupt({ sessionID, resume: false }).catch(() => {})
       throw error
@@ -311,8 +333,8 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
         prompt: workerPrompt({
           task: plan.task,
           step,
-          index: plan.steps.findIndex((item) => item.id === step.id) + 1,
-          total: plan.steps.length,
+          index: stepIDs.length ? stepIDs.indexOf(step.id) + 1 : plan.steps.findIndex((item) => item.id === step.id) + 1,
+          total: stepIDs.length || plan.steps.length,
           candidateTree,
         }),
         metadata: { phase: "work", step: step.id },

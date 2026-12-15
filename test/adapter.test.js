@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import os from "node:os"
 
-import { ACTIVE_LOCATIONS, REVIEWER_PERMISSIONS, WRITER_PERMISSIONS, createOpencodeHost, extractFinalAssistant, registerRoleAgents } from "../src/adapter/opencode.js"
+import { ACTIVE_LOCATIONS, REVIEWER_PERMISSIONS, WRITER_PERMISSIONS, createOpencodeHost, extractFinalAssistant, observeRoleIdle, registerRoleAgents } from "../src/adapter/opencode.js"
 import { parseConfig } from "../src/config.js"
 
 const options = {
@@ -64,7 +64,7 @@ function fakeCtx() {
         session.promptID = `msg_${input.sessionID}`
         return { id: session.promptID, sessionID: input.sessionID, type: "user" }
       },
-      async wait() {},
+      async wait({ sessionID }) { await observeRoleIdle({ sessionID, background: [] }) },
       async context({ sessionID }) {
         const session = sessions.get(sessionID)
         return [
@@ -89,6 +89,48 @@ function fakeCtx() {
   }
   return { ctx, created, prompts, synthetics, removed, entries }
 }
+
+test("a worker waits through intermediate stops and reads only the settled continuation", async () => {
+  const { ctx } = fakeCtx()
+  const host = createOpencodeHost({ ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  const paused = Promise.withResolvers()
+  const sessionID = "ses_1"
+  const job = { kind: "shell", sessionID }
+  let waits = 0
+  ctx.session.wait = async () => {
+    if (++waits === 1) {
+      await observeRoleIdle({ sessionID, background: [job, job] })
+      paused.resolve()
+    }
+  }
+  const context = ctx.session.context
+  let reads = 0
+  ctx.session.context = async input => {
+    reads++
+    return context(input)
+  }
+  const result = host.work({ kind: "step", step, plan: { task: "t", steps: [step] } })
+  await paused.promise
+  await observeRoleIdle({ sessionID: "other", background: [] })
+  await observeRoleIdle({ sessionID, background: [job] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 0)
+  await observeRoleIdle({ sessionID, background: [{ ...job, sessionID: "child" }] })
+  assert.equal(await result, "ok")
+  assert.equal(waits, 2)
+  assert.equal(reads, 1)
+})
+
+test("an unfinished background job times out without accepting the draft or resuming the role", async () => {
+  const { ctx } = fakeCtx()
+  const config = { ...parseConfig(options), sessionTimeoutMs: 30 }
+  const host = createOpencodeHost({ ctx, config, parentSessionID: "parent", repoRoot: os.tmpdir() })
+  ctx.session.wait = async ({ sessionID }) => observeRoleIdle({ sessionID, background: [{ sessionID, kind: "shell" }] })
+  const interrupts = []
+  ctx.session.interrupt = async input => interrupts.push(input)
+  await assert.rejects(host.work({ kind: "step", step, plan: { task: "t", steps: [step] } }), { code: "session_timeout" })
+  assert.deepEqual(interrupts, [{ sessionID: "ses_1", resume: false }])
+})
 
 test("role sessions use their models and the real checkout directory, never a parent link", async () => {
   const fake = fakeCtx()
@@ -204,11 +246,14 @@ test("only the first step repair reuses its author; later and final fixes use fr
 
 test("parallel reviews retain the step, integration is not attributed to the last step", async () => {
   const fake = fakeCtx()
-  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent",
+    repoRoot: os.tmpdir(), stepIDs: ["first", "S1", "last"] })
   for (const focus of ["requirements", "code", "integration"]) {
     await host.review({ focus, plan: { task: "t" }, steps: [step], diff: "", files: [] })
   }
   assert.deepEqual(fake.prompts.map((p) => p.metadata?.relay?.step), ["S1", "S1", null])
+  assert.deepEqual(fake.prompts.map(({ metadata: { relay } }) => [relay.position, relay.total]),
+    [[2, 3], [2, 3], [undefined, undefined]])
 })
 
 test("role profiles only deny, so operator denials are never overridden", () => {

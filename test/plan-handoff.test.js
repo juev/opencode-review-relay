@@ -43,7 +43,6 @@ async function makeRepo(t) {
 }
 
 const options = {
-  approval: "form",
   roles: {
     orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },
@@ -116,7 +115,7 @@ function relayResult() {
   }
 }
 
-async function harness(t, { options: rawOptions = options, result = relayResult(), messages, sessionInfo = {}, idleConfirmMs, workspaceError, updateFails = 0, formFails = 0, restoreFails = 0, beforeBaseline, omitToolHook = false, creationEvent = true, creationDirectory, creationParentID, creationCreated = 900, sessionCreated = creationCreated, cacheLimit, storage } = {}) {
+async function harness(t, { options: rawOptions = options, result = relayResult(), messages, sessionInfo = {}, idleConfirmMs, workspaceError, updateFails = 0, restoreFails = 0, beforeBaseline, omitToolHook = false, creationEvent = true, creationDirectory, creationParentID, creationCreated = 900, sessionCreated = creationCreated, cacheLimit, storage } = {}) {
   const root = await makeRepo(t)
   if (beforeBaseline) await beforeBaseline(root)
   const baseline = await worktreeTree(root)
@@ -124,8 +123,6 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
   const hooks = []
   const toolHooks = []
   const forms = []
-  const formPermissions = []
-  const formCancels = []
   const synthetics = []
   const updates = []
   const interrupts = []
@@ -175,7 +172,6 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
   }
   let workspaces = 0
   let switches = 0
-  let interruptStaysBusy = Number(sessionInfo.interruptStaysBusy ?? 0)
 
   const profiles = new Map([
     ["build", { permissions: [{ action: "read", resource: "private", effect: "deny" }] }],
@@ -228,6 +224,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
         select(agent, previous)
       },
       hook: async (name, callback) => {
+        if (name === "experimental.idle") return { dispose: async () => {} }
         assert.equal(name, "context")
         hooks.push(callback)
         return { dispose: async () => {} }
@@ -259,29 +256,13 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
       interrupt: async ({ sessionID }) => {
         assert.equal(sessionID, "parent")
         interrupts.push(sessionID)
-        if (interruptStaysBusy > 0) {
-          interruptStaysBusy -= 1
-          return { interrupted: true }
-        }
-        info.time = { idle: Date.now() }
         return { interrupted: true }
       },
       synthetic: async (input) => {
         synthetics.push(input)
       },
       form: {
-        create: async (input) => {
-          if (formFails > 0) {
-            formFails -= 1
-            throw new Error("form backend unavailable")
-          }
-          forms.push(input)
-          formPermissions.push(info.permissions)
-          return { id: `form_${forms.length}`, ...input }
-        },
-        cancel: async (input) => {
-          formCancels.push(input)
-        },
+        create: async input => forms.push(input),
       },
     },
     event: {
@@ -402,6 +383,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     return `sw${switches}`
   }
   const select = (agent, previous, { record = true } = {}) => {
+    info.agent = agent
     if (record) recordSwitch(agent, previous)
     channel.push({ type: "session.agent.selected", data: { sessionID: "parent", agent, previous } })
   }
@@ -424,8 +406,6 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     hooks,
     toolHooks,
     forms,
-    formPermissions,
-    formCancels,
     recordSwitch,
     synthetics,
     updates,
@@ -544,6 +524,7 @@ test("the Plan-only hook appends the shared contract and leaves other agents alo
   await h.hooks[0](planInput)
   assert.equal(planInput.system.length, 1)
   assert.match(planInput.system[0].text, /```relay-plan/)
+  assert.match(planInput.system[0].text, /\/relay-run in Plan/)
   assert.match(planInput.system[0].text, /dependsOn/)
   await h.hooks[0](planInput)
   assert.equal(planInput.system.length, 1, "the contract must not be duplicated")
@@ -565,10 +546,8 @@ async function initialPlan(t, overrides = {}) {
   return h
 }
 
-const commandOptions = { roles: options.roles, checks: options.checks }
-
 test("/relay-run binds the visible revision, gates once and hands the staged result to Build", async t => {
-  const h = await initialPlan(t, { options: commandOptions, result: { ...relayResult(), applyReceipt: { changed: true } } })
+  const h = await initialPlan(t, { result: { ...relayResult(), applyReceipt: { changed: true } } })
   h.transcript.push({ id: "revision", type: "user", text: "Уточни план" })
   await h.planRequest()
   h.transcript.push(planAssistant("last", planText.replace("Do it", "Revised")))
@@ -581,13 +560,16 @@ test("/relay-run binds the visible revision, gates once and hands the staged res
   assert.equal(h.runs.length, 1)
   assert.equal(h.runs[0].plan.task, "Уточни план")
   assert.equal(h.runs[0].plan.steps[0].title, "Revised")
+  assert.deepEqual(h.synthetics.map(s => s.description), [
+    "Relay · Started · 1 step", "Relay · Checks and review passed", "Relay · Returning to Build",
+  ])
   assert.equal(planHash(h.runs[0].plan), request.planHash)
   assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
   assert.deepEqual(h.forms, [])
 })
 
 test("Plan text, a form reply and a normal Build switch do not authorize or interrupt anything", async t => {
-  const h = await initialPlan(t, { options: commandOptions })
+  const h = await initialPlan(t)
   h.transcript.at(-1).content[0].text = "/relay-run\n" + planText
   h.reply("form_1", "run")
   h.info.time.busy = 100
@@ -598,7 +580,7 @@ test("Plan text, a form reply and a normal Build switch do not authorize or inte
 })
 
 test("manual idle exit discards the Plan snapshot without opening a form", async t => {
-  const h = await initialPlan(t, { options: commandOptions })
+  const h = await initialPlan(t)
   const request = runRequest("parent", h.transcript)
   await h.ctx.session.switchAgent({ sessionID: "parent", agent: "build" })
   await waitFor(() => h.disposals.length === 1, "idle Plan exit")
@@ -607,7 +589,7 @@ test("manual idle exit discards the Plan snapshot without opening a form", async
 })
 
 test("/relay-run never approves a stale view or an edited checkout", async t => {
-  const h = await initialPlan(t, { options: commandOptions })
+  const h = await initialPlan(t)
   const request = runRequest("parent", h.transcript)
   h.transcript.at(-1).content[0].text = planText.replace("Here is", "Changed")
   assert.match((await h.run(request)).error, /transcript changed/)
@@ -621,8 +603,9 @@ test("/relay-run never approves a stale view or an edited checkout", async t => 
 })
 
 test("/relay-run rechecks the proposal after switching even without a switch event", async t => {
-  const h = await initialPlan(t, { options: commandOptions })
-  h.ctx.session.switchAgent = async () => {
+  const h = await initialPlan(t)
+  h.ctx.session.switchAgent = async ({ agent }) => {
+    if (agent === PLAN_AGENT) return h.select(PLAN_AGENT, "build")
     h.recordSwitch("build", PLAN_AGENT)
     h.info.agent = "build"
     h.transcript[1].content[0].text = planText.replace("Do it", "Other plan")
@@ -633,14 +616,8 @@ test("/relay-run rechecks the proposal after switching even without a switch eve
   assert.deepEqual([h.runs, h.forms, h.info.permissions], [[], [], []])
 })
 
-test("form mode cannot be bypassed with a run command", async t => {
-  const h = await initialPlan(t)
-  assert.match((await h.run()).error, /form/)
-  assert.deepEqual([h.runs, h.updates], [[], []])
-})
-
 test("/relay-run refuses a newer user turn even when the approved block survives", async t => {
-  const h = await initialPlan(t, { options: commandOptions })
+  const h = await initialPlan(t)
   const update = h.ctx.session.update
   h.ctx.session.update = async input => {
     await update(input)
@@ -652,79 +629,65 @@ test("/relay-run refuses a newer user turn even when the approved block survives
   assert.deepEqual([h.runs, h.forms, h.info.permissions], [[], [], []])
 })
 
-test("direct Plan start binds the first prompt before the response and runs only on confirmation", async (t) => {
-  const h = await initialPlan(t)
-  assert.equal(h.workspaces, 1)
-  h.transcript.push({ id: "second", type: "user", text: "Refine the plan" })
-  await h.planRequest()
-  h.transcript.push(planAssistant("updated", planText))
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "initial Plan approval")
-  assert.equal(h.workspaces, 1)
-  assert.equal(h.forms[0].metadata.relay.entryID, "first")
-  assert.equal(h.forms[0].metadata.relay.messageID, "updated")
-  assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
-  assert.equal(h.runs.length, 0)
-  h.reply("form_1", "run")
-  await waitFor(() => h.runs.length === 1, "confirmed initial Plan")
-})
-
-test("direct Plan start refuses edits during planning and never reuses the plan on re-entry", async (t) => {
-  const h = await initialPlan(t)
-  await writeFile(path.join(h.root, "outside.txt"), "outside\n")
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(s => s.text.includes("source changed since Plan")), "source refusal")
-  await unlink(path.join(h.root, "outside.txt"))
-  h.select(PLAN_AGENT, "build")
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(s => s.text.includes("no complete machine-readable plan")), "empty re-entry")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-})
-
-test("direct Plan start still requires live creation proof", async (t) => {
-  const h = await initialPlan(t, { creationEvent: false })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(s => s.text.includes("no live session creation event")), "creation refusal")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-})
-
-test("a superseded direct Plan entry cannot be confirmed even before its switch event arrives", async (t) => {
-  const h = await initialPlan(t)
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "initial Plan approval")
-  h.recordSwitch(PLAN_AGENT, "build")
-  h.reply("form_1", "run")
-  await waitFor(() => h.synthetics.some(s => s.text.includes("stale_plan_entry")), "stale entry")
-  assert.equal(h.runs.length, 0)
-})
-
-test("only the owning Location reports a missing Plan snapshot", async (t) => {
-  const h = await harness(t, { creationEvent: false })
-  t.after(h.cleanup)
-  h.channel.push({
-    type: "session.agent.selected",
-    location: { directory: `${h.root}-other` },
-    data: { sessionID: "other", agent: "build", previous: PLAN_AGENT },
-  })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(s => s.text.includes("no source snapshot")), "missing snapshot")
-  assert.deepEqual(h.synthetics.map(s => s.sessionID), ["parent"])
-  assert.equal(h.workspaces, 0)
-  assert.equal(h.forms.length, 0)
-})
-
-function enableReplan(h) {
-  const created = []
-  const prompts = []
-  h.ctx.session.create = async input => {
-    created.push(input)
-    return { ...input, id: "fresh" }
-  }
-  h.ctx.session.prompt = async input => prompts.push(input)
-  return { created, prompts }
+async function refused(h, reason) {
+  const { error } = await h.run()
+  assert.match(error, reason)
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual([h.runs, h.updates, h.forms, h.interrupts], [[], [], [], []])
 }
+
+async function accepted(h) {
+  assert.deepEqual(await h.run(), {})
+  await waitFor(() => h.runs.length === 1 && h.updates.length === 2, "one run and permission restore")
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.deepEqual(h.forms, [])
+}
+
+function duringGate(h, change) {
+  const update = h.ctx.session.update
+  h.ctx.session.update = async input => {
+    await update(input)
+    if (input.permissions === DENY_ALL_PERMISSIONS) await change()
+  }
+}
+
+// Inspect the actual instructions handed to the worker before its first prompt.
+async function workerRules(h) {
+  await accepted(h)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "worker registration")
+  h.ctx.agent.list = async () => ({ data: [...h.profiles].map(([id, profile]) => ({ id, ...profile })) })
+  h.ctx.session.create = async input => ({ ...input, id: "worker" })
+  let rules
+  h.ctx.session.instructions = { entry: { put: async ({ value }) => {
+    rules = value
+    throw new Error("captured worker instructions")
+  } } }
+  const { createHost, plan } = h.runs[0]
+  await assert.rejects(createHost(h.root).work({ plan, step: plan.steps[0] }), /captured worker instructions/)
+  return rules
+}
+
+test("a missing checkpoint after reload refuses in Plan without switching or creating a session", async t => {
+  const h = await initialPlan(t)
+  await h.reload()
+  const before = structuredClone(h.transcript)
+  await refused(h, /No verified Plan snapshot.*fresh Plan session/)
+  assert.deepEqual(h.transcript, before)
+})
+
+test("direct Plan start still requires live creation proof", async t => {
+  const h = await initialPlan(t, { creationEvent: false })
+  await refused(h, /no live session creation event/)
+})
+
+test("a superseded direct Plan entry cannot be run even before its switch event arrives", async t => {
+  const h = await initialPlan(t)
+  duringGate(h, () => h.recordSwitch(PLAN_AGENT, "build"))
+  assert.match((await h.run()).error, /stale_plan_entry/)
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual([h.runs, h.info.permissions], [[], []])
+})
 
 async function savedPlan(t, { initial = false, finish = true } = {}) {
   const records = new Map()
@@ -758,32 +721,27 @@ async function savedPlan(t, { initial = false, finish = true } = {}) {
   }
   assert.doesNotMatch(JSON.stringify([...records]), /private policy|Add the v2 marker|Here is the plan/)
   await h.reload()
-  h.info.agent = "build"
-  const exit = (seq = 12) => {
-    h.recordSwitch("build", PLAN_AGENT)
-    event("session.agent.selected", seq, { agent: "build", previous: PLAN_AGENT })
+  h.ctx.session.switchAgent = async ({ agent }) => {
+    const previous = h.info.agent
+    h.info.agent = agent
+    h.recordSwitch(agent, previous)
+    event("session.agent.selected", h.seq ?? 12, { agent, previous })
   }
-  return { ...h, ...enableReplan(h), file, records, exit, event }
+  return Object.assign(h, { file, records })
 }
 
 for (const initial of [false, true]) {
   test(`reload preserves the exact ${initial ? "initial" : "switched"} plan and requires a fresh approval`, async t => {
     const h = await savedPlan(t, { initial })
-    h.exit()
-    await waitFor(() => h.forms.length === 1, "recovered form")
-    assert.equal(h.forms[0].metadata.relay.planHash, planHash(parseNativePlan(planText, { task: "Add the v2 marker" })))
+    await accepted(h)
+    assert.equal(planHash(h.runs[0].plan), planHash(parseNativePlan(planText, { task: "Add the v2 marker" })))
     assert.equal(h.records.size, 0)
-    assert.equal(h.runs.length, 0)
-    h.reply("form_1", "run")
-    h.reply("form_1", "run")
-    await waitFor(() => h.runs.length === 1 && h.updates.length === 2, "single confirmed run")
-    assert.deepEqual(h.updates.at(-1), [])
-    assert.equal(h.created.length, 0)
+    assert.equal(h.info.agent, "build")
   })
 }
 
 for (const change of ["draft", "sequence gap", "other branch", "other HEAD", "rules", "corrupt", "expired", "changed plan"]) {
-  test(`after reload ${change} permits only Replan, never execution`, async t => {
+  test(`after reload ${change} leaves Plan usable and starts no worker`, async t => {
     const h = await savedPlan(t, { finish: change !== "draft" })
     const [stored] = h.records.values()
     if (change === "other branch") git(h.root, "branch", "-m", "other")
@@ -795,190 +753,58 @@ for (const change of ["draft", "sequence gap", "other branch", "other HEAD", "ru
       stored.raw = JSON.stringify({ ...JSON.parse(stored.raw), saved: 1 })
       stored.checksum = rulesDigest(stored.raw)
     }
-    h.exit(change === "sequence gap" ? 14 : 12)
-    await waitFor(() => h.forms.length === 1, "Replan form")
-    assert.equal(h.forms[0].metadata.relay.kind, "replan")
-    assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
-    h.reply("form_1", change === "corrupt" ? "run" : "cancel")
-    await waitFor(() => h.updates.length === 2, "gate restored")
-    assert.deepEqual(h.updates.at(-1), [])
-    assert.equal(h.created.length, 0)
-    assert.equal(h.runs.length, 0)
+    if (change === "sequence gap") h.seq = 14
+    const { error } = await h.run()
+    assert.match(error, /snapshot|saved Plan|instruction state|plan changed/)
+    assert.equal(h.info.agent, PLAN_AGENT)
+    assert.deepEqual([h.updates, h.forms, h.runs], [[], [], []])
+    if (change !== "sequence gap") assert.equal(h.transcript.at(-1).type, "assistant")
   })
 }
 
-test("a failed Replan creation releases the original permissions and consumes the reply", async t => {
-  const h = await savedPlan(t, { finish: false })
-  const permissions = [{ action: "edit", resource: "*", effect: "deny" }]
-  h.info.permissions = permissions
-  let attempts = 0
-  h.ctx.session.create = async () => {
-    attempts++
-    throw new Error("creation failed")
-  }
-  h.exit()
-  await waitFor(() => h.forms.length === 1, "Replan form")
-  h.reply("form_1", "replan")
-  h.reply("form_1", "replan")
-  await waitFor(() => h.updates.length === 2, "parent unlocked")
-  assert.deepEqual(h.info.permissions, permissions)
-  assert.equal(attempts, 1)
-  assert.equal(h.prompts.length, 0)
-  assert.equal(h.runs.length, 0)
-  assert.ok(h.synthetics.some(s => s.text.includes("Replan failed")))
-})
-
-test("changed rules after recovery invalidate even the current Run reply", async t => {
+test("a rule change during recovery releases the gate and restores Plan", async t => {
   const h = await savedPlan(t)
-  h.exit()
-  await waitFor(() => h.forms.length === 1, "recovered approval")
-  assert.equal(h.forms[0].metadata.relay.kind, "plan-approval")
-  await writeFile(h.file, "replacement policy")
-  h.reply("form_1", "run")
-  await waitFor(() => h.updates.length === 2, "gate restored")
-  assert.equal(h.runs.length, 0)
+  duringGate(h, () => writeFile(h.file, "new policy"))
+  assert.match((await h.run()).error, /instruction state/)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual(h.runs, [])
 })
 
-test("compaction can drop the task from context; Replan transfers it once into the same checkout", async t => {
+test("a busy Build turn racing the switch is neither interrupted nor overwritten", async t => {
   const h = await initialPlan(t)
-  const { created, prompts } = enableReplan(h)
-  h.info.agent = "build"
-  h.transcript.splice(0, 1, { id: "compact", type: "compaction", status: "completed", summary: "untrusted summary" })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "Replan form")
-  assert.equal(h.forms[0].metadata.relay.kind, "replan")
-  h.reply("form_1", "replan")
-  h.reply("form_1", "replan")
-  await waitFor(() => h.updates.length === 2, "Replan completed")
-  assert.equal(created.length, 1)
-  assert.equal(created[0].agent, "plan")
-  assert.equal(created[0].location.directory, h.root)
-  assert.equal(created[0].parentID, undefined)
-  assert.equal(created[0].permissions, undefined)
-  assert.equal(prompts.length, 1)
-  assert.equal(prompts[0].sessionID, "fresh")
-  assert.match(prompts[0].text, /Add the v2 marker/)
-  assert.match(prompts[0].text, /Here is the plan/)
-  assert.doesNotMatch(prompts[0].text, /untrusted summary|```relay-plan/)
-  assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [])
-})
-
-test("a newer idle turn cannot confirm the interrupted Build turn during polling", async t => {
-  const h = await harness(t, { sessionInfo: { agent: "build", time: { busy: 2, idle: 1 } }, idleConfirmMs: 1 })
-  t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  h.ctx.session.interrupt = async () => {
-    h.info.time = { busy: 4, idle: 5 }
-    return { interrupted: true }
+  const select = h.ctx.session.switchAgent
+  h.ctx.session.switchAgent = async input => {
+    await select(input)
+    h.info.time.busy = 100
   }
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.length || h.forms.length, "superseded handoff")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.updates.length, 0)
-  assert.ok(h.synthetics.some(s => s.text.includes("superseded")))
+  assert.match((await h.run()).error, /idle Build/)
+  assert.equal(h.info.agent, "build")
+  assert.deepEqual([h.runs, h.interrupts, h.updates], [[], [], []])
 })
 
-test("late idle retries the handoff once; a truncated plan can only be replanned", async t => {
-  const h = await harness(t, {
-    sessionInfo: { agent: "build", time: { busy: 2, idle: 1 }, interruptStaysBusy: 1 }, idleConfirmMs: 1,
-  })
-  t.after(h.cleanup)
-  const { created } = enableReplan(h)
-  await h.enterPlanWithRules()
-  h.transcript.at(-1).content[0].text = planText.slice(0, -5)
+test("a manual exit invalidates an old plan, and a new entry can run a new proposal", async t => {
+  const h = await initialPlan(t)
+  const old = runRequest("parent", h.transcript)
   h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(s => s.text.includes("Waiting for idle")), "deferred exit")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.updates.length, 0)
-  h.info.time.idle = 3
-  for (const type of ["session.execution.interrupted", "session.idle"]) h.channel.push({ type, data: { sessionID: "parent" } })
-  await waitFor(() => h.forms.length === 1, "late handoff")
-  assert.equal(h.forms[0].metadata.relay.kind, "replan")
-  h.ctx.session.prompt = async () => { throw new Error("prompt failed") }
-  h.reply("form_1", "replan")
-  await waitFor(() => h.updates.length === 2, "failed prompt restored permissions")
-  assert.ok(h.synthetics.some(s => s.text.includes("Replan failed")))
-  assert.equal(created.length, 1)
-  assert.equal(h.runs.length, 0)
-  assert.equal(h.forms.length, 1)
-})
-
-test("leaving Plan only offers a bound form; switching away never executes", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-
   h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
+  await waitFor(() => h.workspaces === 2, "new Plan entry")
+  assert.match((await h.run(old)).error, /final relay-plan/)
+  h.transcript.push({ id: "next", type: "user", text: "Next task" })
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  assert.equal(h.runs.length, 0)
-  const hash = planHash(parseNativePlan(planText, { task: "Add the v2 marker", maxSteps: 12 }))
-  assert.equal(h.forms[0].metadata.relay.planHash, hash)
-  assert.equal(h.forms[0].metadata.relay.messageID, "a1")
-  assert.equal(h.forms[0].metadata.relay.baselineTree, h.baseline)
-  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(h.defaultRules))
-  assert.ok(h.forms[0].metadata.relay.entryID)
-  assert.equal(h.forms[0].fields[0].default, "cancel")
-  assert.ok(h.synthetics.some(({ text }) => /Nothing has run/.test(text)))
-  // Build is already gated when the form appears, not only once Run is chosen.
-  assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
-
-  // Duplicate switch events are harmless.
-  h.select("build", PLAN_AGENT)
-  await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(h.forms.length, 1)
-
-  // Re-entering Plan cancels the stale form and starts a fresh snapshot.
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.formCancels.length === 1, "stale form cancellation")
-  assert.match(h.formCancels[0].message, /reopened/i)
-  h.transcript.push({ id: "u2", type: "user", text: "Second task" })
-  await waitFor(() => h.workspaces === 2, "second Plan snapshot")
-  await h.planRequest()
-  h.transcript.push({
-    id: "a2",
-    type: "assistant",
-    agent: PLAN_AGENT,
-    finish: "stop",
-    time: { created: 1100, completed: 1101 },
-    content: [
-      {
-        type: "text",
-        text: planBlock([
-          { id: "S1", title: "Second change", scope: "app.txt", acceptance: ["second"], dependsOn: [] },
-        ]),
-      },
-    ],
-  })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 2, "second approval form")
-  assert.equal(h.forms[1].metadata.relay.messageID, "a2")
-  assert.notEqual(h.forms[1].metadata.relay.entryID, "sw0")
-
-  // Cancel is an answer, not a run.
-  h.reply("form_2", "cancel")
-  await waitFor(() => h.synthetics.some(({ text }) => /plan discarded/.test(text)), "discard receipt")
-  await waitFor(() => h.updates.length === 4, "cancel permission restore")
-  assert.deepEqual(h.updates.at(-1), [])
-  assert.equal(h.runs.length, 0)
+  h.transcript.push(planAssistant("new", planText))
+  await accepted(h)
+  assert.equal(h.runs[0].plan.task, "Next task")
 })
 
-test("unknown automatic checks release Build without offering approval or dispatching a worker", async (t) => {
+test("unknown automatic checks refuse before switching or dispatching a worker", async (t) => {
   const h = await harness(t, { options: { ...options, checks: "auto" } })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(({ text }) => /Set options.checks explicitly/.test(text)), "checks refusal")
-  await waitFor(() => h.disposals.length === 1, "workspace cleanup")
-  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  await refused(h, /Set options.checks explicitly/)
 })
 
-test("automatic checks shown before approval are the commands sent to the run", async (t) => {
+test("automatic checks detected during preflight are the commands sent to the run", async (t) => {
   const h = await harness(t, {
     options: { ...options, checks: "auto" },
     async beforeBaseline(root) {
@@ -989,12 +815,7 @@ test("automatic checks shown before approval are the commands sent to the run", 
   })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-  assert.ok(h.forms[0].fields[0].description.includes("go test ./..."))
-  assert.equal(h.runs.length, 0)
-  h.reply("form_1", "run")
-  await waitFor(() => h.runs.length === 1, "relay run")
+  await accepted(h)
   assert.deepEqual(h.runs[0].config.checks, [{ name: "test", command: "go test ./...", kind: "test" }])
 })
 
@@ -1003,11 +824,7 @@ test("explicit confirmation runs the workspace relay and restores the parent ses
   t.after(h.cleanup)
 
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-  h.reply("form_1", "run")
-  await waitFor(() => h.runs.length === 1, "relay run")
-  await waitFor(() => h.updates.length === 2, "permission restore")
+  await accepted(h)
 
   const run = h.runs[0]
   assert.equal(run.workspace.root, h.root)
@@ -1028,42 +845,16 @@ test("explicit confirmation runs the workspace relay and restores the parent ses
 
   // No synthetic in this flow may resume/wake the Build agent.
   assert.ok(h.synthetics.every(({ resume }) => resume === false))
-  assert.equal(h.formCancels.length, 0)
 })
 
-test("a changed plan response invalidates the open form", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-
-  await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  // The host can rewrite the assistant row (a retry, for example). The form is
-  // bound to the bytes that were approved; a different plan must not run.
-  h.transcript.find((message) => message.id === "a1").content = [
-    {
-      type: "text",
-      text: planBlock([{ id: "S1", title: "Different", scope: "other.txt", acceptance: ["other"], dependsOn: [] }]),
-    },
-  ]
-  h.reply("form_1", "run")
-  await waitFor(() => h.synthetics.some(({ text }) => /plan changed/.test(text)), "plan-changed receipt")
-  assert.equal(h.runs.length, 0)
-})
-
-test("a changed working tree invalidates the open form", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-
-  await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  await writeFile(path.join(h.root, "app.txt"), "v2\n")
-  h.reply("form_1", "run")
-  await waitFor(() => h.synthetics.some(({ text }) => /source changed after the plan was approved/.test(text)), "stale-source receipt")
-  assert.equal(h.runs.length, 0)
+test("source edits during dispatch restore the exact previous permissions", async t => {
+  const permissions = [{ action: "read", resource: "private", effect: "deny" }]
+  const h = await initialPlan(t, { sessionInfo: { agent: PLAN_AGENT, permissions } })
+  duringGate(h, () => writeFile(path.join(h.root, "app.txt"), "outside edit"))
+  assert.match((await h.run()).error, /source_changed/)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, permissions])
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual(h.runs, [])
 })
 
 test("an ambiguous latest block is rejected instead of falling back to an older plan", async (t) => {
@@ -1081,36 +872,8 @@ test("an ambiguous latest block is rejected instead of falling back to an older 
     time: { created: 1100, completed: 1101 },
     content: [{ type: "text", text: "```relay-plan\n{not json}\n```" }],
   })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(({ text }) => /relay-plan block is not usable/.test(text)), "invalid-plan receipt")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing the plan")
-})
-
-test("re-entering Plan does not resurrect the previous plan", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 1, "first Plan snapshot")
-  await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "first approval form")
-  h.reply("form_1", "cancel")
-  await waitFor(() => h.synthetics.some(({ text }) => /plan discarded/.test(text)), "first form cancelled")
-
-  // A second Plan entry with no new plan must not fall back to the first plan.
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 2, "second Plan snapshot")
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /no complete machine-readable plan found in this Plan session/.test(text)),
-    "no-plan receipt",
-  )
-  assert.equal(h.forms.length, 1, "the old plan was not offered again")
-  assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
+  assert.throws(() => h.run(), SyntaxError)
+  assert.deepEqual([h.runs, h.updates], [[], []])
 })
 
 test("leaving Plan never takes a fallback source snapshot", async (t) => {
@@ -1121,8 +884,7 @@ test("leaving Plan never takes a fallback source snapshot", async (t) => {
 
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.synthetics.some(({ text }) => /fixture snapshot failed/.test(text)), "entry snapshot failure")
-  h.select("build", PLAN_AGENT)
-  await new Promise((resolve) => setTimeout(resolve, 100))
+  await refused(h, /No source snapshot/)
   assert.equal(h.workspaces, 1, "the leave path did not open a fresh workspace")
   assert.equal(h.forms.length, 0)
   assert.equal(h.updates.length, 0)
@@ -1139,11 +901,7 @@ test("a failed source check at Plan entry cannot be revived by cleaning before e
 
   await writeFile(file, "v1\n")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  // The next entry is processed only after the previous exit event completes.
-  await h.enterPlanWithRules()
-  assert.equal(h.forms.length, 0, "a refused entry must not offer approval after cleanup")
-  assert.equal(h.runs.length, 0)
+  await refused(h, /No source snapshot/)
   assert.ok(h.synthetics.every(({ resume }) => resume === false))
 })
 
@@ -1154,86 +912,28 @@ test("a failed parent-session lock offers nothing", async (t) => {
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan snapshot")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(({ text }) => /could not lock the parent session/.test(text)), "lock refusal")
+  assert.match((await h.run()).error, /could not lock the parent session/)
+  assert.equal(h.info.agent, PLAN_AGENT)
   assert.equal(h.forms.length, 0)
   assert.equal(h.updates.length, 0)
   assert.equal(h.runs.length, 0)
 })
 
-test("a form creation failure restores the parent-session gate", async (t) => {
-  const h = await harness(t, { formFails: 1 })
-  t.after(h.cleanup)
-
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 1, "Plan snapshot")
-  await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /could not create the approval form/.test(text)),
-    "form failure",
-  )
-  await waitFor(() => h.updates.length === 2, "gate restore")
-  assert.deepEqual(h.updates[0], DENY_ALL_PERMISSIONS)
-  assert.deepEqual(h.updates[1], [])
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-})
-
 test("a failed restore keeps the Build agent gated and reports it", async (t) => {
-  const h = await harness(t, { formFails: 1, restoreFails: 1 })
+  const h = await harness(t, { restoreFails: 1 })
   t.after(h.cleanup)
 
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan snapshot")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
+  duringGate(h, () => h.transcript.push({ id: "stop", type: "user", text: "Stop" }))
+  assert.match((await h.run()).error, /plan changed/)
   await waitFor(
     () => h.synthetics.some(({ text }) => /could not restore Build permissions/.test(text)),
     "restore failure receipt",
   )
   assert.deepEqual(h.info.permissions, DENY_ALL_PERMISSIONS, "the fail-closed lock remains")
   assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-})
-
-test("a busy switch interrupts and requires confirmed idle before the form", async (t) => {
-  const h = await harness(t, { sessionInfo: { agent: "build", time: { busy: 2, idle: 1 } } })
-  t.after(h.cleanup)
-
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
-  await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "form after confirmed idle")
-  assert.equal(h.interrupts.length, 1, "a busy Build turn is stopped before approval")
-  assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
-
-  // A later Build turn starts while the form is open; tools are already denied
-  // but the relay still stops the turn and re-confirms idle before it runs.
-  h.info.time = { busy: 4, idle: 3 }
-  h.reply("form_1", "run")
-  await waitFor(() => h.runs.length === 1, "relay run after interrupt")
-  assert.equal(h.interrupts.length, 2)
-  assert.deepEqual(h.updates.at(-1), [], "permissions restored after the run")
-})
-
-test("an interrupt acknowledgement alone does not offer the form", async (t) => {
-  const h = await harness(t, {
-    sessionInfo: { agent: "build", time: { busy: 2, idle: 1 }, interruptStaysBusy: 1 },
-    idleConfirmMs: 60,
-  })
-  t.after(h.cleanup)
-
-  h.select(PLAN_AGENT, "build")
-  await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /could not confirm the Build turn stopped/.test(text)),
-    "idle-confirmation refusal",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.updates.length, 0, "the gate is never applied without an idle session")
   assert.equal(h.runs.length, 0)
 })
 
@@ -1248,7 +948,7 @@ test("a switch event without previous is resolved from the transcript", async (t
   // recorded by the host still names Plan as the source.
   h.recordSwitch("build", PLAN_AGENT)
   h.select("build", undefined, { record: false })
-  await waitFor(() => h.forms.length === 1, "approval form from optional previous")
+  await waitFor(() => h.disposals.length === 1, "manual exit")
   assert.equal(h.runs.length, 0)
 })
 
@@ -1269,13 +969,7 @@ test("a host without the tool boundary hook refuses to dispatch", async (t) => {
 
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan snapshot")
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /host_tool_hook_unavailable/.test(text)),
-    "tool-hook refusal",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  await refused(h, /host_tool_hook_unavailable/)
 })
 
 test("invalid plugin options are reported on the handoff instead of running", async (t) => {
@@ -1283,10 +977,7 @@ test("invalid plugin options are reported on the handoff instead of running", as
   t.after(h.cleanup)
 
   h.select(PLAN_AGENT, "build")
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.synthetics.some(({ text }) => /invalid_config/.test(text)), "config receipt")
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  await refused(h, /invalid_config/)
 })
 
 /** A completed Plan assistant message with the host's provenance fields. */
@@ -1481,11 +1172,10 @@ test("the rules bound to a plan come from the request that produced it", async (
     ],
   })
 
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-  assert.equal(h.forms[0].metadata.relay.messageID, "a1")
-  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(firstRules))
-  assert.notEqual(h.forms[0].metadata.relay.rulesHash, rulesDigest(laterRules))
+  h.transcript.splice(-2)
+  const rules = await workerRules(h)
+  assert.ok(rules.includes(firstRules))
+  assert.ok(!rules.includes(laterRules))
 })
 
 test("a Plan turn without readable instruction state offers nothing", async (t) => {
@@ -1494,14 +1184,8 @@ test("a Plan turn without readable instruction state offers nothing", async (t) 
 
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /could not read the instruction state/.test(text)),
-    "missing instruction state",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
+  await h.planRequest({ messages: [{ id: "different", type: "user", text: "Other turn" }] })
+  await refused(h, /could not read the instruction state/)
 })
 
 test("rule captures are bound to the exact request anchor and policy tail", () => {
@@ -1626,11 +1310,8 @@ test("chronological instruction updates are bound to the exact Plan request", as
     ),
   )
 
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
   const expected = `${baseline}\n\nInstruction update that applied during the approved Plan (in order):\n${notice.text}`
-  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(expected))
-  assert.equal(h.forms[0].metadata.relay.messageID, "a2")
+  assert.ok((await workerRules(h)).includes(expected))
 })
 
 test("nested guidance the planner read is part of the bound policy", async (t) => {
@@ -1659,43 +1340,35 @@ test("nested guidance the planner read is part of the bound policy", async (t) =
   await h.planRequest({ system })
   h.transcript.push(planAssistant("a2", planBlock(steps)))
 
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
   const expected = `${baseline}\n\nInstructions read during the approved Plan (in order):\n${nested.text}`
-  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(expected))
+  assert.ok((await workerRules(h)).includes(expected))
 })
 
-test("Build agent notices after the plan do not change the request at offer or confirmation", async t => {
+test("Build agent notices after the plan do not change the request during dispatch", async t => {
   const h = await harness(t)
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.recordSwitch("build", PLAN_AGENT)
   const notice = (id, sources) => ({
     id, type: "system", text: `Instructions updated: ${sources.join(", ")}`,
     metadata: { notice: "instructions", instructionSources: sources },
   })
-  h.transcript.push(notice("build", ["core/codemode", "core/skill-guidance", "core/agent"]))
-  h.transcript.push({ id: "ack", type: "user", text: "ОК" })
-  h.select("build", PLAN_AGENT, { record: false })
-  await waitFor(() => h.forms.length === 1, "approval despite the Build turn")
-  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(h.defaultRules))
-  h.transcript.push(notice("tools", ["core/codemode", "core/skill-guidance"]))
-  h.reply("form_1", "run")
-  await waitFor(() => h.runs.length === 1, "confirmed plan")
+  duringGate(h, () => {
+    h.transcript.push(notice("build", ["core/codemode", "core/skill-guidance", "core/agent"]))
+    h.transcript.push(notice("tools", ["core/codemode", "core/skill-guidance"]))
+  })
+  assert.ok((await workerRules(h)).includes(h.defaultRules))
   assert.equal(h.runs[0].plan.task, "Add the v2 marker")
 })
 
-test("a real rule change after Plan still invalidates an open approval", async t => {
+test("a real rule change after Plan still invalidates an approved plan", async t => {
   const h = await harness(t)
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval")
-  h.transcript.push({
+  duringGate(h, () => h.transcript.push({
     id: "rules", type: "system", text: "New policy",
     metadata: { notice: "instructions", instructionSources: ["core/agent", "core/instructions"] },
-  })
-  h.reply("form_1", "run")
+  }))
+  assert.match((await h.run()).error, /instruction state/)
   await waitFor(() => h.updates.length === 2, "stale approval released")
   assert.equal(h.runs.length, 0)
 })
@@ -1715,7 +1388,7 @@ test("a policy update between the request and its plan fails closed", async (t) 
   })
   h.transcript.push(planAssistant("a2", planText))
 
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /could not read the instruction state/.test(text)),
     "uncaptured-request refusal",
@@ -1745,7 +1418,7 @@ test("an unreadable applicable AGENTS.md refuses the handoff with its path", asy
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /cannot verify the applicable AGENTS\.md/.test(text)),
     "unreadable-rules refusal",
@@ -1764,7 +1437,7 @@ test("a readable AGENTS.md the host did not capture also refuses", async (t) => 
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /not part of the captured Plan rules/.test(text)),
     "uncaptured-rules refusal",
@@ -1772,7 +1445,7 @@ test("a readable AGENTS.md the host did not capture also refuses", async (t) => 
   assert.equal(h.forms.length, 0)
 })
 
-test("an ordinary nested read whose only AGENTS.md is unreadable refuses the form", async (t) => {
+test("an ordinary nested read whose only AGENTS.md is unreadable blocks dispatch", async (t) => {
   const nestedRead = () => [
     {
       id: "tool1",
@@ -1829,7 +1502,7 @@ test("an ordinary nested read whose only AGENTS.md is unreadable refuses the for
   blocked.select(PLAN_AGENT, "build")
   await waitFor(() => blocked.workspaces === 1, "Plan workspace snapshot")
   await blocked.planRequest({ system: systemFor(blocked.root) })
-  blocked.select("build", PLAN_AGENT)
+  await refused(blocked, /cannot verify the applicable AGENTS/)
   await waitFor(
     () => blocked.synthetics.some(({ text }) => /cannot verify the applicable AGENTS\.md/.test(text)),
     "nested unreadable refusal",
@@ -1841,7 +1514,7 @@ test("an ordinary nested read whose only AGENTS.md is unreadable refuses the for
   assert.equal(blocked.forms.length, 0)
   assert.equal(blocked.runs.length, 0)
 
-  // Readable control: the same ordinary read and layout offers the form.
+  // Readable control: the same ordinary read and layout allows dispatch.
   const allowed = await harness(t, {
     beforeBaseline: async (root) => {
       await writeFile(path.join(root, "AGENTS.md"), "ROOT_RULE\n")
@@ -1856,9 +1529,7 @@ test("an ordinary nested read whose only AGENTS.md is unreadable refuses the for
   allowed.select(PLAN_AGENT, "build")
   await waitFor(() => allowed.workspaces === 1, "Plan workspace snapshot")
   await allowed.planRequest({ system: systemFor(allowed.root) })
-  allowed.select("build", PLAN_AGENT)
-  await waitFor(() => allowed.forms.length === 1, "approval form")
-  assert.equal(allowed.runs.length, 0)
+  await accepted(allowed)
 })
 
 test("a staged revert refuses the handoff", async (t) => {
@@ -1868,13 +1539,7 @@ test("a staged revert refuses the handoff", async (t) => {
   h.select(PLAN_AGENT, "build")
   await waitFor(() => h.workspaces === 1, "Plan workspace snapshot")
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /has a staged or committed revert/.test(text)),
-    "revert refusal",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  await refused(h, /has a staged or committed revert/)
 })
 
 test("structured cwd and compaction markers select the fail-closed guard", () => {
@@ -1918,7 +1583,7 @@ test("a native cwd change before leaving Plan refuses the handoff", async (t) =>
   await h.enterPlanWithRules()
   // The host records a structured location switch when the session moves.
   h.transcript.push({ id: "loc1", type: "location-switched", location: { directory: `${h.root}-moved` } })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /changed its working directory/.test(text)),
     "cwd refusal",
@@ -1926,7 +1591,7 @@ test("a native cwd change before leaving Plan refuses the handoff", async (t) =>
   assert.ok(h.synthetics.some(({ text }) => text.includes(`${h.root}-moved`)), "the receipt names the new directory")
   assert.equal(h.forms.length, 0)
   assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
+  assert.deepEqual(h.updates, [], "the gate is never applied")
 })
 
 test("a malformed location marker still fails closed", async (t) => {
@@ -1936,7 +1601,7 @@ test("a malformed location marker still fails closed", async (t) => {
   // `location` is required by the 2.5.1 schema; a missing directory is not a
   // reason to trust the transcript.
   h.transcript.push({ id: "locbad", type: "location-switched" })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /changed its working directory/.test(text)),
     "malformed cwd refusal",
@@ -1950,14 +1615,14 @@ test("a completed compaction checkpoint before leaving Plan refuses the handoff"
   t.after(h.cleanup)
   await h.enterPlanWithRules()
   h.transcript.push({ id: "comp1", type: "compaction", status: "completed", reason: "auto", summary: "summary" })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /compaction checkpoint/.test(text)),
     "compaction refusal",
   )
   assert.equal(h.forms.length, 0)
   assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
+  assert.deepEqual(h.updates, [], "the gate is never applied")
 })
 
 test("a compaction record without a status fails closed", async (t) => {
@@ -1965,7 +1630,7 @@ test("a compaction record without a status fails closed", async (t) => {
   t.after(h.cleanup)
   await h.enterPlanWithRules()
   h.transcript.push({ id: "compbad", type: "compaction" })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /compaction checkpoint/.test(text)),
     "unknown compaction refusal",
@@ -1982,9 +1647,7 @@ test("a fresh Plan entry after an earlier compaction still refuses", async (t) =
   await waitFor(() => h.workspaces === 1, "first Plan snapshot")
   await h.planRequest()
   h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "first approval form")
-  h.reply("form_1", "cancel")
-  await waitFor(() => h.synthetics.some(({ text }) => /plan discarded/.test(text)), "discard receipt")
+  await waitFor(() => h.disposals.length === 1, "manual exit")
 
   // The context is compacted, then the user re-enters Plan and plans again.
   h.transcript.push({ id: "comp0", type: "compaction", status: "completed", reason: "auto", summary: "older" })
@@ -1994,51 +1657,26 @@ test("a fresh Plan entry after an earlier compaction still refuses", async (t) =
   await h.planRequest()
   h.transcript.push(planAssistant("a2", planBlock(steps)))
 
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /compaction checkpoint/.test(text)),
     "re-entry compaction refusal",
   )
-  assert.equal(h.forms.length, 1, "no second form is offered")
   assert.equal(h.runs.length, 0)
 })
 
-test("a cwd change while the form is open blocks execution", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  h.transcript.push({ id: "loc2", type: "location-switched", location: { directory: `${h.root}-moved` } })
-  h.reply("form_1", "run")
-  await waitFor(
-    () =>
-      h.synthetics.some(
-        ({ text }) => /refusing to start/.test(text) && /changed its working directory/.test(text),
-      ),
-    "confirmation-time cwd refusal",
-  )
-  assert.equal(h.runs.length, 0, "the relay never ran")
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
-})
-
-test("a compaction checkpoint while the form is open blocks execution", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  h.transcript.push({ id: "comp2", type: "compaction", status: "completed", reason: "auto", summary: "late" })
-  h.reply("form_1", "run")
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /refusing to start/.test(text) && /compaction checkpoint/.test(text)),
-    "confirmation-time compaction refusal",
-  )
-  assert.equal(h.runs.length, 0, "the relay never ran")
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after refusing")
-})
+for (const marker of [
+  { type: "location-switched", location: { directory: "/elsewhere" } },
+  { type: "compaction", status: "completed" },
+]) {
+  test(`a ${marker.type} during dispatch blocks execution`, async t => {
+    const h = await initialPlan(t)
+    duringGate(h, () => h.transcript.push({ id: "late", ...marker }))
+    assert.match((await h.run()).error, /changed its working directory|compaction checkpoint/)
+    assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+    assert.deepEqual(h.runs, [])
+  })
+}
 
 test("lookalike user text is not treated as a native cwd change", async (t) => {
   const h = await harness(t)
@@ -2047,9 +1685,9 @@ test("lookalike user text is not treated as a native cwd change", async (t) => {
   // Only the host's structured `location-switched` message counts. A user
   // quoting the render text must not block a stable Plan session.
   h.transcript.push({ id: "text1", type: "user", text: "The working directory has been changed to /elsewhere." })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-  assert.equal(h.runs.length, 0)
+  await h.planRequest()
+  h.transcript.push(planAssistant("new", planText))
+  await accepted(h)
 })
 
 test("a failed compaction attempt does not block a stable Plan session", async (t) => {
@@ -2057,11 +1695,9 @@ test("a failed compaction attempt does not block a stable Plan session", async (
   t.after(h.cleanup)
   await h.enterPlanWithRules()
   // The host keeps the context window when the summary fails, so this is not a
-  // checkpoint and the stable plan still offers.
+  // checkpoint and the stable plan still runs.
   h.transcript.push({ id: "compfail", type: "compaction", status: "failed", reason: "auto" })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-  assert.equal(h.runs.length, 0)
+  await accepted(h)
 })
 
 // --- working-directory provenance ------------------------------------------
@@ -2178,7 +1814,7 @@ test("an imported session that looks fresh is refused by its stored creation tim
   const h = await harness(t, { creationCreated: 900, sessionCreated: 100 })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /imported or replayed/.test(text)),
     "import refusal",
@@ -2201,7 +1837,7 @@ test("an imported session with pre-creation messages is refused even when the tr
   })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /imported or replayed/.test(text)),
     "imported-history refusal",
@@ -2210,14 +1846,11 @@ test("an imported session with pre-creation messages is refused even when the tr
   assert.equal(h.runs.length, 0)
 })
 
-test("a session created after the plugin subscribed still offers a stable plan", async (t) => {
+test("a session created after the plugin subscribed still runs a stable plan", async (t) => {
   const h = await harness(t)
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form for an anchored session")
-  assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
-  assert.equal(h.runs.length, 0)
+  await accepted(h)
 })
 
 test("an existing fresh-looking session with no creation event is refused after reload", async (t) => {
@@ -2227,7 +1860,7 @@ test("an existing fresh-looking session with no creation event is refused after 
   const h = await harness(t, { creationEvent: false })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
     "unobserved-creation refusal",
@@ -2255,16 +1888,16 @@ test("a first request that races the creation event is promoted only by the veri
     location: { directory: h.root },
     data: { sessionID: "parent", projectID: "project", location: { directory: h.root }, slug: "parent", version: "2.5.1" },
   })
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form after the late creation proof")
-  assert.equal(h.runs.length, 0)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "late creation event processed")
+  await accepted(h)
 })
 
 test("a creation event observed in another Location cannot anchor this session", async (t) => {
   const h = await harness(t, { creationDirectory: `${os.tmpdir()}-elsewhere` })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
     "foreign-creation refusal",
@@ -2277,7 +1910,7 @@ test("a forked or imported creation event is refused even when the transcript lo
   const h = await harness(t, { creationParentID: "parent-history" })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /forked from or imported with inherited history/.test(text)),
     "inherited-history refusal",
@@ -2316,7 +1949,7 @@ test("a creation event cannot re-anchor a session already invalidated by history
     location: { directory: h.root },
     data: { sessionID: "parent", location: { directory: h.root }, projectID: "project", slug: "s", version: "2.5.1" },
   })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /already had conversation history/.test(text)),
     "history refusal survives a late creation event",
@@ -2369,7 +2002,7 @@ test("an invalidated session evicted from the bounded cache cannot be re-anchore
   // shape. With the record gone this request is held again, not re-anchored.
   h.transcript.splice(0, 3)
   await h.planRequest()
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
     "evicted record stays unproven",
@@ -2383,11 +2016,9 @@ test("a session.forked event invalidates the handoff", async (t) => {
   t.after(h.cleanup)
   await h.enterPlanWithRules()
   h.channel.push({ type: "session.forked", data: { sessionID: "parent", parentID: "other" } })
-  h.select("build", PLAN_AGENT)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /forked from another session/.test(text)),
-    "fork refusal",
-  )
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "fork event processed")
+  await refused(h, /forked from another session/)
   assert.equal(h.forms.length, 0)
   assert.equal(h.runs.length, 0)
 })
@@ -2412,7 +2043,7 @@ test("a session already holding a completed turn is refused as unprovable", asyn
   })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
+  await refused(h, /already had conversation history/)
   await waitFor(
     () => h.synthetics.some(({ text }) => /working directory cannot be proven/.test(text)),
     "unproven-history refusal",
@@ -2433,7 +2064,7 @@ test("a request whose cwd is not the session location is refused", async (t) => 
   // A silent `setCwd` (machines + native cd) writes no message, so this request
   // is the only evidence. It must be rejected, not trusted.
   await h.planRequest({ cwd: path.join(h.root, "elsewhere") })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /request working directory does not match/.test(text)),
     "cwd-mismatch refusal",
@@ -2450,7 +2081,7 @@ test("a silent cwd change between requests invalidates durably after it reverts"
   // request-time cwd reveals the move, and the return must not restore trust.
   await h.planRequest({ cwd: path.join(h.root, "moved") })
   await h.planRequest({ cwd: h.root })
-  h.select("build", PLAN_AGENT)
+  await h.run()
   await waitFor(
     () => h.synthetics.some(({ text }) => /working directory changed/.test(text)),
     "durable cwd refusal",
@@ -2478,11 +2109,11 @@ test("a session.moved event invalidates the handoff without a transcript marker"
   // No `location-switched` is added to the transcript: the move is known only
   // from the host event, which a later commit/revert cannot erase.
   h.channel.push({ type: "session.moved", data: { sessionID: "parent", location: { directory: `${h.root}-moved` } } })
-  h.select("build", PLAN_AGENT)
   await waitFor(
     () => h.synthetics.some(({ text }) => /moved to another location/.test(text)),
     "event-based cwd refusal",
   )
+  await refused(h, /moved to another location/)
   assert.ok(
     h.synthetics.some(({ text }) => /Start a fresh session directly in the intended directory/.test(text)),
     "the move receipt names the recovery",
@@ -2491,32 +2122,30 @@ test("a session.moved event invalidates the handoff without a transcript marker"
   assert.equal(h.runs.length, 0)
 })
 
-test("a move while the form is open cancels the approval", async (t) => {
-  const h = await harness(t)
-  t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form")
-
-  h.channel.push({ type: "session.moved", data: { sessionID: "parent", location: { directory: `${h.root}-moved` } } })
-  await waitFor(() => h.formCancels.length === 1, "moved form cancellation")
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /session moved while the plan approval was open/.test(text)),
-    "moved while open receipt",
-  )
-  assert.equal(h.runs.length, 0)
-  assert.deepEqual(h.updates.at(-1), [], "the gate is restored after the move")
+test("a move during dispatch restores permissions without switching the moved session", async t => {
+  const h = await initialPlan(t)
+  duringGate(h, () => { h.info.location = { directory: `${h.root}-other` } })
+  assert.match((await h.run()).error, /parent session or workspace changed/)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.equal(h.info.agent, "build")
+  assert.deepEqual(h.runs, [])
 })
 
-test("a fresh session with refinements at the frozen cwd still offers", async (t) => {
+test("a move event during verification blocks dispatch even after a return to the same directory", async t => {
+  const h = await initialPlan(t)
+  duringGate(h, () => h.channel.push({ type: "session.moved", data: { sessionID: "parent" } }))
+  assert.match((await h.run()).error, /parent session or workspace changed/)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.deepEqual(h.runs, [])
+})
+
+test("a fresh session with refinements at the frozen cwd still runs", async (t) => {
   const h = await harness(t)
   t.after(h.cleanup)
   await h.enterPlanWithRules()
   h.transcript.push({ id: "u2", type: "user", text: "Also mention the docs" })
   await h.planRequest()
   h.transcript.push(planAssistant("a2", planBlock(steps)))
-  h.select("build", PLAN_AGENT)
-  await waitFor(() => h.forms.length === 1, "approval form after refinements")
-  assert.equal(h.forms[0].metadata.relay.messageID, "a2")
-  assert.equal(h.runs.length, 0)
+  await accepted(h)
+  assert.equal(h.runs[0].plan.task, "Also mention the docs")
 })

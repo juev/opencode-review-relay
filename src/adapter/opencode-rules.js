@@ -102,7 +102,7 @@ const noticeText = (message) => {
   return inner !== null ? inner : textOf(message)
 }
 
-/** Stable digest used in the approval form so the bound rules are auditable. */
+/** Stable digest for the rules bound to a saved Plan. */
 export function rulesDigest(text) {
   return createHash("sha256").update(String(text ?? "")).digest("hex")
 }

@@ -1,7 +1,7 @@
 /**
  * End-to-end handoff over a real checkout. The shared workspace relay is
  * exercised by its own tests; here an injected runner performs the final write
- * so the plugin boundary (snapshot, form, approval receipts) is covered.
+ * so the plugin boundary (snapshot, command, approval receipts) is covered.
  */
 
 import test from "node:test"
@@ -15,6 +15,7 @@ import { PLAN_AGENT, createDefinition } from "../src/plugin.js"
 import { worktreeTree } from "../src/core/git.js"
 import { openWorkspace as realOpenWorkspace } from "../src/core/workspace.js"
 import { RelayError } from "../src/errors.js"
+import { runRequest } from "../src/run-command.js"
 
 // Both fixture setup and the real adapter must see the same isolated Git config.
 Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
@@ -33,7 +34,6 @@ async function makeRepo(t) {
 }
 
 const options = {
-  approval: "form",
   roles: {
     orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },
@@ -131,24 +131,18 @@ function observePlanSnapshot(synthetics) {
   }
 }
 
-test("Plan → form → explicit approval reaches the relay and leaves an uncommitted candidate", async (t) => {
-  const root = await makeRepo(t)
-  const commitBefore = git(root, "rev-parse", "HEAD")
-  const baseline = await worktreeTree(root)
+async function enterPlan(t, root, synthetics, definition, waitForEntry) {
   const events = channel()
-  const forms = []
-  const synthetics = []
-  const runs = []
   const hooks = []
-  let opens = 0
   const transcript = [
     { id: "sw1", type: "agent-switched", agent: PLAN_AGENT, previous: "build" },
     { id: "u1", type: "user", role: "user", text: "Bump the marker" },
     { id: "a1", type: "assistant", role: "assistant", agent: PLAN_AGENT, finish: "stop", time: { created: 2, completed: 3 }, content: [{ type: "text", text: planText }] },
   ]
-  const info = { id: "parent", location: { directory: root }, time: { idle: 1, created: 1 } }
+  const info = { id: "parent", agent: PLAN_AGENT, location: { directory: root }, time: { idle: 1, created: 1 } }
 
   const ctx = {
+    rpc: { register: async (_, handlers) => { rpc = handlers } },
     location: { directory: root, project: { id: "project", directory: root } },
     options,
     tool: { hook: async () => ({ dispose: async () => {} }) },
@@ -162,19 +156,35 @@ test("Plan → form → explicit approval reaches the relay and leaves an uncomm
       update: async ({ permissions }) => {
         info.permissions = permissions
       },
-      interrupt: async () => ({ interrupted: true }),
-      synthetic: async (input) => synthetics.push(input),
-      form: {
-        create: async (input) => {
-          forms.push(input)
-          return { id: "form_1", ...input }
-        },
-        cancel: async () => {},
+      switchAgent: async ({ agent }) => {
+        const previous = info.agent
+        info.agent = agent
+        transcript.push({ id: "sw2", type: "agent-switched", agent, previous, time: { created: 9 } })
+        events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent, previous } })
       },
+      synthetic: async (input) => synthetics.push(input),
     },
     event: { subscribe: ({ signal }) => events.stream(signal) },
   }
 
+  let rpc
+  const cleanup = await definition.setup(ctx)
+  t.after(cleanup)
+
+  events.push({ type: "session.created", created: 1, data: { sessionID: "parent", location: { directory: root } } })
+  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: PLAN_AGENT, previous: "build" } })
+  await waitForEntry()
+  await hooks[0]({ sessionID: "parent", agent: PLAN_AGENT, system: planSystem("PROJECT_RULE", root), messages: transcript.slice(0, 2) })
+  return { info, run: () => rpc.run(runRequest("parent", transcript)) }
+}
+
+test("/relay-run reaches the relay and leaves an uncommitted candidate", async (t) => {
+  const root = await makeRepo(t)
+  const commitBefore = git(root, "rev-parse", "HEAD")
+  const baseline = await worktreeTree(root)
+  const synthetics = []
+  const runs = []
+  let opens = 0
   const definition = createDefinition({
     openWorkspace: async () => {
       opens += 1
@@ -206,21 +216,11 @@ test("Plan → form → explicit approval reaches the relay and leaves an uncomm
       }
     },
   })
-  const cleanup = await definition.setup(ctx)
-  t.after(cleanup)
-
-  events.push({ type: "session.created", created: 1, data: { sessionID: "parent", location: { directory: root } } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: PLAN_AGENT, previous: "build" } })
-  await waitFor(() => opens === 1, "Plan snapshot")
-  await hooks[0]({ sessionID: "parent", agent: PLAN_AGENT, system: planSystem("PROJECT_RULE", root), messages: transcript.slice(0, 2) })
-  // The host writes a native `agent-switched` message when the user leaves Plan.
-  transcript.push({ id: "sw2", type: "agent-switched", agent: "build", previous: PLAN_AGENT, time: { created: 9 } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: "build", previous: PLAN_AGENT } })
-  await waitFor(() => forms.length === 1, "approval form")
+  const parent = await enterPlan(t, root, synthetics, definition, () => waitFor(() => opens === 1, "Plan snapshot"))
   assert.equal(runs.length, 0)
   assert.equal(await readFile(path.join(root, "app.txt"), "utf8"), "v1\n")
 
-  events.push({ type: "form.replied", data: { sessionID: "parent", id: "form_1", answer: { decision: "run" } } })
+  assert.deepEqual(await parent.run(), {})
   await waitFor(() => synthetics.some(({ text }) => /relay: approved/.test(text)), "approval receipt")
 
   assert.equal(runs.length, 1)
@@ -231,115 +231,41 @@ test("Plan → form → explicit approval reaches the relay and leaves an uncomm
   assert.ok(synthetics.some(({ text }) => /\[F1\] minor/.test(text)), synthetics.map(({ text }) => text).join("\n"))
 })
 
-test("the real workspace adapter supplies the snapshot tree bound by the form", async (t) => {
+test("the real workspace adapter supplies the snapshot tree bound by /relay-run", async (t) => {
   const root = await makeRepo(t)
   assert.equal(git(root, "status", "--porcelain"), "")
   const baseTree = git(root, "rev-parse", "HEAD^{tree}")
-  const events = channel()
-  const forms = []
   const synthetics = []
-  const hooks = []
   const snapshot = observePlanSnapshot(synthetics)
-  const transcript = [
-    { id: "sw1", type: "agent-switched", agent: PLAN_AGENT, previous: "build" },
-    { id: "u1", type: "user", role: "user", text: "Bump the marker" },
-    { id: "a1", type: "assistant", role: "assistant", agent: PLAN_AGENT, finish: "stop", time: { created: 2, completed: 3 }, content: [{ type: "text", text: planText }] },
-  ]
-  const info = { id: "parent", location: { directory: root }, time: { idle: 1, created: 1 } }
-
-  const ctx = {
-    location: { directory: root, project: { id: "project", directory: root } },
-    options,
-    tool: { hook: async () => ({ dispose: async () => {} }) },
-    session: {
-      hook: async (name, callback) => {
-        hooks.push(callback)
-        return { dispose: async () => {} }
-      },
-      get: async () => ({ ...info }),
-      context: async () => transcript,
-      update: async () => {},
-      interrupt: async () => ({ interrupted: true }),
-      synthetic: async (input) => synthetics.push(input),
-      form: { create: async (input) => (forms.push(input), { id: "form_1", ...input }), cancel: async () => {} },
-    },
-    event: { subscribe: ({ signal }) => events.stream(signal) },
-  }
-
+  let dispatched
   const definition = createDefinition({
     openWorkspace: snapshot.openWorkspace,
-    runWorkspaceRelay: async () => assert.fail("must not run"),
+    runWorkspaceRelay: async ({ workspace }) => {
+      dispatched = workspace.baseline
+      return { candidateTree: baseTree, steps: [], fixRounds: 0, advisories: [] }
+    },
   })
-  const cleanup = await definition.setup(ctx)
-  t.after(cleanup)
-
-  events.push({ type: "session.created", created: 1, data: { sessionID: "parent", location: { directory: root } } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: PLAN_AGENT, previous: "build" } })
-  await snapshot.waitForEntry()
-  await hooks[0]({ sessionID: "parent", agent: PLAN_AGENT, system: planSystem("PROJECT_RULE", root), messages: transcript.slice(0, 2) })
-  transcript.push({ id: "sw2", type: "agent-switched", agent: "build", previous: PLAN_AGENT, time: { created: 9 } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: "build", previous: PLAN_AGENT } })
-  await waitFor(() => forms.length > 0 || synthetics.length > 0, "approval form")
-  assert.equal(forms.length, 1, synthetics.map(({ text }) => text).join("\n"))
-  assert.equal(forms[0].metadata.relay.baselineTree, baseTree)
-
-  events.push({ type: "form.replied", data: { sessionID: "parent", id: "form_1", answer: { decision: "cancel" } } })
-  await waitFor(() => synthetics.some(({ text }) => /plan discarded/.test(text)), "discard receipt")
+  const parent = await enterPlan(t, root, synthetics, definition, snapshot.waitForEntry)
+  assert.deepEqual(await parent.run(), {})
+  await waitFor(() => dispatched, "dispatch")
+  assert.equal(dispatched, baseTree)
 })
 
-test("a source change during Plan offers no approval form", async (t) => {
+test("a source change during Plan refuses the command before switching", async (t) => {
   const root = await makeRepo(t)
   assert.equal(git(root, "status", "--porcelain"), "")
   const baseCommit = git(root, "rev-parse", "HEAD")
-  const events = channel()
-  const forms = []
   const synthetics = []
-  const hooks = []
   const snapshot = observePlanSnapshot(synthetics)
-  const transcript = [
-    { id: "sw1", type: "agent-switched", agent: PLAN_AGENT, previous: "build" },
-    { id: "u1", type: "user", role: "user", text: "Bump" },
-    { id: "a1", type: "assistant", role: "assistant", agent: PLAN_AGENT, finish: "stop", time: { created: 2, completed: 3 }, content: [{ type: "text", text: planText }] },
-  ]
-  const info = { id: "parent", location: { directory: root }, time: { idle: 1, created: 1 } }
-
-  const ctx = {
-    location: { directory: root, project: { id: "project", directory: root } },
-    options,
-    tool: { hook: async () => ({ dispose: async () => {} }) },
-    session: {
-      hook: async (name, callback) => {
-        hooks.push(callback)
-        return { dispose: async () => {} }
-      },
-      get: async () => ({ ...info }),
-      context: async () => transcript,
-      update: async () => {},
-      interrupt: async () => ({ interrupted: true }),
-      synthetic: async (input) => synthetics.push(input),
-      form: { create: async (input) => (forms.push(input), { id: "form_1", ...input }), cancel: async () => {} },
-    },
-    event: { subscribe: ({ signal }) => events.stream(signal) },
-  }
-
   const definition = createDefinition({
     openWorkspace: snapshot.openWorkspace,
     runWorkspaceRelay: async () => assert.fail("must not run"),
   })
-  const cleanup = await definition.setup(ctx)
-  t.after(cleanup)
-
-  events.push({ type: "session.created", created: 1, data: { sessionID: "parent", location: { directory: root } } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: PLAN_AGENT, previous: "build" } })
-  await snapshot.waitForEntry()
-  await hooks[0]({ sessionID: "parent", agent: PLAN_AGENT, system: planSystem("PROJECT_RULE", root), messages: transcript.slice(0, 2) })
+  const parent = await enterPlan(t, root, synthetics, definition, snapshot.waitForEntry)
   await writeFile(path.join(root, "app.txt"), "edited during plan\n")
-  transcript.push({ id: "sw2", type: "agent-switched", agent: "build", previous: PLAN_AGENT, time: { created: 9 } })
-  events.push({ type: "session.agent.selected", data: { sessionID: "parent", agent: "build", previous: PLAN_AGENT } })
-  await waitFor(() => synthetics.length > 0, "Plan exit receipt")
-  assert.equal(forms.length, 0)
-  assert.match(synthetics[0].text, /source changed since Plan was entered/)
-  assert.match(synthetics[0].text, /Preserve your edits.*clean Git working tree.*fresh plan/)
+  assert.match((await parent.run()).error, /source_dirty/)
+  assert.equal(parent.info.agent, PLAN_AGENT)
+  assert.equal(parent.info.permissions, undefined)
   assert.equal(git(root, "rev-parse", "HEAD"), baseCommit)
   assert.equal(git(root, "diff", "--name-only"), "app.txt")
   assert.equal(await readFile(path.join(root, "app.txt"), "utf8"), "edited during plan\n")

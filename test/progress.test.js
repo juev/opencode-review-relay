@@ -74,9 +74,9 @@ test("only this parent's running roles, with both reviewers and the repair", () 
   ]
   const session = running(list)
   assert.deepEqual(activeRoles(session, "parent"), [
-    { id: "a", label: "S1 Requirements", model: "sol", start: 1234 },
-    { id: "b", label: "S1 Code review", model: "sol", start: 1234 },
-    { id: "c", label: "S2 Fixer", model: "sol", start: 1234 },
+    { id: "a", label: "S1 Requirements", activity: "Working", model: "sol", start: 1234 },
+    { id: "b", label: "S1 Code review", activity: "Working", model: "sol", start: 1234 },
+    { id: "c", label: "S2 Fixer", activity: "Working", model: "sol", start: 1234 },
   ])
   session.status = () => "idle"
   assert.deepEqual(activeRoles(session, "parent"), [])
@@ -89,7 +89,55 @@ test("final review and worker labels use bounded fields only", () => {
   const bad = role("bad", "review", "input: secret")
   const session = running([worker, bad, role("b", "review", "integration", null)])
   assert.deepEqual(activeRoles(session, "parent"), [
-    { id: "a", label: "S1 Worker", model: "—", start: 1234 },
-    { id: "b", label: "Integration review", model: "sol", start: 1234 },
+    { id: "a", label: "S1 Worker", activity: "Working", model: "—", start: 1234 },
+    { id: "b", label: "Integration review", activity: "Working", model: "sol", start: 1234 },
   ])
+})
+
+test("activity counts only this turn and never renders raw tool names, inputs or outputs", () => {
+  const worker = role("a", "work", null, "docs")
+  const session = running([worker])
+  const tool = (name, status) => ({ type: "tool", name, state: { status, input: "private", content: "private" } })
+  const active = tool("patch", "streaming")
+  const messages = [
+    { type: "assistant", content: [tool("shell", "completed")] },
+    { type: "idle" },
+    { type: "user", metadata: { relay: { phase: "fix", step: "docs", position: 2, total: 3 } } },
+    { type: "assistant", content: [tool("read", "completed"), active] },
+  ]
+  session.message.list = () => messages
+  const row = () => activeRoles(session, "parent")[0]
+  assert.equal(row().label, "2/3  docs Fixer")
+  assert.equal(row().activity, "Patching · 2 tool calls")
+  active.name = "private-service"
+  active.state.status = "running"
+  assert.equal(row().activity, "Using tool · 2 tool calls")
+  assert.doesNotMatch(JSON.stringify(row()), /private/)
+  active.state.status = "completed"
+  assert.equal(row().activity, "Working · 2 tool calls")
+})
+
+test("the same step stays visible across a background shell and its continuation", () => {
+  const session = running([role("a", "work")])
+  const messages = session.message.list("a")
+  session.message.list = () => messages
+  messages.push({ type: "idle", outcome: "succeeded" })
+  session.status = () => "idle"
+  const job = { sessionID: "child", status: "running", command: "secret" }
+  const rows = previous => activeRoles(session, "parent", { list: () => [job] }, previous)
+  assert.deepEqual(rows(), [])
+  job.sessionID = "a"
+  assert.equal(rows()[0].activity, "Waiting for background work")
+  const visible = rows()
+  session.message.list = () => []
+  assert.deepEqual(rows(visible), visible)
+  job.status = "completed"
+  assert.deepEqual(rows(visible), [])
+  session.message.list = () => messages
+  messages.push({ type: "synthetic", metadata: { jobID: "secret" } })
+  session.status = () => "running"
+  assert.equal(rows()[0].label, "S1 Worker")
+  assert.doesNotMatch(JSON.stringify(rows()), /secret/)
+  messages.push({ type: "idle", outcome: "succeeded" })
+  assert.deepEqual(rows(), [])
 })
