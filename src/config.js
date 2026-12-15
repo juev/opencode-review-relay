@@ -8,7 +8,7 @@ const OPTIONAL_ROLES = ["fixer"]
 /**
  * @typedef {{ provider: string, model: string, agent?: string }} RoleModel
  * @typedef {{ worker: RoleModel, reviewer: RoleModel,
- *   fixer: RoleModel, checks: Check[] | "auto", approval: "command" | "form",
+ *   fixer: RoleModel, checks: Check[] | "auto", approval: "command",
  *   stepChecks: Check[], prepare: Check[], generate: Check[], checkLog?: string,
  *   maxFixRounds: number, maxDiffBytes: number, maxSteps: number, maxParallel: number, sessionTimeoutMs: number, keepSessions: boolean }} RelayConfig
  * @typedef {{name:string, command:string, timeoutMs?:number, kind?:string}} Check
@@ -44,7 +44,7 @@ export function parseConfig(options) {
   if (checkLog && !checkLog.startsWith("/")) throw invalid("checkLog must be an absolute path")
 
   return {
-    approval: raw.approval === undefined ? "command" : choice(raw.approval, "approval", ["command", "form"]),
+    approval: raw.approval === undefined ? "command" : choice(raw.approval, "approval", ["command"]),
     worker: parsedRoles.worker,
     reviewer: parsedRoles.reviewer,
     fixer,

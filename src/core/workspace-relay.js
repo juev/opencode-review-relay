@@ -24,7 +24,8 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
         const results = await host.env.checks(specs)
         if (specs && results.length !== specs.length) fail("checks_missing", `${label}: incomplete command results`)
         for (const result of results) {
-          if (result.logPath) await note(`relay: ${label} ${result.name}: ${result.ok ? "pass" : "fail"}; log ${result.logPath}`)
+          if (result.logPath) await note(`relay: ${label} ${result.name}: ${result.ok ? "pass" : "fail"}; log ${result.logPath}`,
+            `${label} · Check ${result.ok ? "passed" : "failed"}`)
         }
         return results
       }
@@ -61,7 +62,8 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
       .slice(0, maxParallel)
     if (!next.length) fail("invalid_dependencies", "no ready step in the approved plan")
     const waveBase = current
-    note(`relay: starting ${next.map(({ id }) => id).join(", ")} on ${waveBase.slice(0, 12)}`)
+    const ids = next.map(({ id }) => id).join(", ")
+    note(`relay: starting ${ids} on ${waveBase.slice(0, 12)}`, `Starting ${ids}`)
     // Join siblings before cleanup even when one step fails.
     const wave = await Promise.allSettled(next.map((step) => {
       const notes = plan.steps.filter((dep) => step.dependsOn?.includes(dep.id) && dep.context)
@@ -85,8 +87,8 @@ export async function runWorkspaceRelay({ workspace, plan, config, createHost, n
   // Apply materializes the reviewed commit before the final clean-source gate
   // so a refusal leaves the operator a durable candidate to recover.
   const applyReceipt = await workspace.apply(combined.candidateTree)
-  if (applyReceipt.changed) await note(`relay: staged reviewed changes; HEAD remains ${applyReceipt.commit}`)
-  else note(`relay: no changes to apply; HEAD remains ${applyReceipt.commit}`)
+  if (applyReceipt.changed) await note(`relay: staged reviewed changes; HEAD remains ${applyReceipt.commit}`, "Changes staged")
+  else note(`relay: no changes to apply; HEAD remains ${applyReceipt.commit}`, "No changes to stage")
   const advisories = [...combined.advisories]
   const seen = new Set(advisories.map(({ file, summary }) => JSON.stringify([file, summary])))
   for (const [step, result] of done) {

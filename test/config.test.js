@@ -14,6 +14,7 @@ const base = {
 test("minimal valid options get documented defaults", () => {
   const config = parseConfig(base)
   assert.equal(config.approval, "command")
+  assert.throws(() => parseConfig({ ...base, approval: "form" }), /approval.*command/)
   assert.throws(() => parseConfig({ ...base, approval: "auto" }), /approval/)
   assert.equal(config.planner, undefined)
   assert.deepEqual(config.fixer, { provider: "flash", model: "flash-2" })

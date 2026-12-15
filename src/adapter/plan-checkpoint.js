@@ -90,20 +90,19 @@ export function checkpoints(ctx) {
     await storage.set(prefix + state.sessionID, { raw, checksum: rulesDigest(raw) })
   }
 
-  // Consume before offering anything. A stale record left by failed cleanup
-  // cannot authorize a later switch: its sequence will no longer be adjacent.
-  async function take(event, info) {
-    if (!storage || !info || info.revert || info.fork || info.agent !== "build" || event.data.previous !== "plan") return null
-    const seq = sequence(event)
-    const id = event.data.sessionID
+  // Consume in Plan. The caller must still prove that the Build switch
+  // immediately follows record.seq before trusting the saved creation proof.
+  async function take(info) {
+    if (!storage || !info || info.revert || info.fork || info.agent !== "plan") return null
+    const id = info.id
     const stored = await storage.get(prefix + id)
-    if (!stored || !await forget(id) || seq === null || info.id !== id ||
+    if (!stored || !await forget(id) ||
         typeof stored.raw !== "string" || Buffer.byteLength(stored.raw) > maxBytes ||
         rulesDigest(stored.raw) !== stored.checksum) return null
     const record = JSON.parse(stored.raw)
     const age = Date.now() - record.saved
     if (record.version !== 1 || record.sessionID !== id || !Number.isFinite(record.saved) ||
-        age < 0 || age > maxAge || !Number.isSafeInteger(record.seq) || record.seq + 1 !== seq ||
+        age < 0 || age > maxAge || !Number.isSafeInteger(record.seq) || record.seq < 0 ||
         !record.source || !record.plan || !record.entry?.messageID || !record.rules?.anchorID ||
         !Array.isArray(record.rules.paths) || !Array.isArray(record.rules.readTargets) ||
         record.binding !== binding(ctx, info) || !sameDirectory(record.directory, ctx.location.directory) ||

@@ -12,18 +12,16 @@ checkout at exit as evidence of its state at entry.
 Both paths require a verified session creation, an unchanged source and
 explicit approval.
 
-By default, `/relay-run` in an idle Plan session approves the final answer.
+`/relay-run` in an idle Plan session approves the final answer.
 The terminal sends the session ID, answer ID, plan hash and answer text hash
 to the server. An unfinished answer or a newer user turn prevents approval.
-The server checks the transcript, selects Build, gates the parent and checks
-the plan, rules and source again before dispatch. Concurrent requests for
-the same session cannot start a second run.
+The server checks the transcript, snapshot, instructions, original directory and configured checks before switching to Build. On refusal, the command returns the reason to the terminal and leaves Plan and its permissions intact.
 
-A manual switch leaves Plan without interrupting Build or opening a form.
+After switching, Relay gates the idle parent and rechecks the plan, rules and source before dispatch. Concurrent requests for the same session cannot start a second run.
+
+A manual switch discards the Plan snapshot without interrupting Build.
 Chat text and model output cannot invoke the command. The command uses
 OpenCode RPC, so clients and plugins with server access are trusted callers.
-With `"approval": "form"`, Relay rejects the command and requires **Run relay**
-on the form it opens when leaving Plan.
 
 ### Recovery before approval
 
@@ -42,20 +40,11 @@ rules exactly. Relay never restores an approval or resumes an interrupted worker
 
 Relay matches the instructions in the request that produced the plan.
 Later notices about Build’s tools or agent do not change that request.
-A project rule update or a newly discovered instruction file invalidates
-the plan, even while the approval form is open.
+A project rule update or a newly discovered instruction file invalidates the plan.
 
-In form mode, if Build is busy at the switch, Relay requests an interrupt. It waits for
-an idle timestamp at or after the start of that turn. A late stop event can
-resume the handoff once. A different turn or agent cancels the wait.
+If a check fails after the switch, Relay restores the previous permissions and returns the same idle Build session to Plan. It leaves a busy or moved session alone. If OpenCode rejects permission restoration, Relay reports the failure and retries when the user re-enters Plan.
 
-If a checkpoint is missing, an event intervened or compaction dropped the
-read history, Relay can offer **Replan** instead. This requires an identifiable
-text task and a clean checkout in the same location. Relay keeps the task
-in memory during Plan so it can survive compaction within that instance.
-Only a **Replan** reply creates a fresh, independent Plan session. Cancellation
-or failure releases the parent gate. If the task is unavailable, the user
-must submit it in a fresh session.
+Missing checkpoints, intervening events and compaction can require a fresh Plan session. Relay never opens a form, starts another Plan session or forwards the task on refusal.
 
 ### Roles
 
@@ -71,6 +60,11 @@ and repairs that reuse the worker session. All roles keep the restrictions on
 `cd`, `external_directory`, `subagent`, `question` and `artifact_publish`.
 Native file path checks do not isolate shell processes. A role’s own commands
 do not count as configured checks.
+
+OpenCode can report an idle session while its shell is still running. Relay
+waits for the role to process its own background results and finish with no
+jobs left before reading the answer or snapshotting the stage. Each continuation
+shares the original `sessionTimeoutMs` deadline. A timeout stops the run.
 
 Each reviewer works in a fresh read-only session on the same tree.
 All reviewers must finish before a repair or cleanup. A malformed response,
@@ -116,5 +110,5 @@ a failed check, a blocking review followed by a clean re-review, and an
 advisory-only review. Compare HEAD, index and raw file contents before and
 after staging. Refuse stale sources and collisions with ignored files.
 Run the integration driver against OpenCode 2.5.1 to check `/relay-run` before
-and after a reload, duplicate rejection, form mode, session identity,
+and after a reload, duplicate rejection, refusals without forms, session identity,
 permissions, role prompts and the absence of transcripts in parent messages.

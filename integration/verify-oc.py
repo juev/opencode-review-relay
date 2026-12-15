@@ -32,9 +32,9 @@ def expected_tree(run, base, changes):
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
 def scenario(mode='advisory', *, override=False):
-    recovery = mode in ('reload', 'replan', 'compact')
-    command = mode in ('command', 'command-reload')
-    assert recovery or command or mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
+    recovery = mode in ('reload', 'gap', 'compact')
+    command = mode in ('command', 'command-reload', 'background')
+    assert recovery or command or mode in ('initial','advisory','repair','check','manual','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
@@ -75,6 +75,14 @@ def scenario(mode='advisory', *, override=False):
                 proposal = {'steps': [dict(plan['steps'][0], context='CONTRACT_REFERENCE')]} if workflow else plan
                 return 'Approved plan proposal.\n```relay-plan\n' + json.dumps(proposal) + '\n```'
             if model in ('flash-test','flash-fix'):
+                if mode == 'background':
+                    if 'call_background' not in history:
+                        return {'tool_calls':[{'index':0,'id':'call_background','type':'function','function':{
+                            'name':'shell','arguments':json.dumps({'command':'sleep 1','background':True})}}]}
+                    if '<background-result' not in history:
+                        stats['paused'] = True
+                        return 'Waiting for the measurement.'
+                    assert stats.get('paused') and not stats['review']
                 if mode == 'final':
                     if 'call_measure' not in history:
                         return {'tool_calls':[{'index':0,'id':'call_measure','type':'function','function':{
@@ -100,6 +108,8 @@ def scenario(mode='advisory', *, override=False):
                     return {'tool_calls':[{'index':0,'id':'call_fixture_'+model+str(done),'type':'function','function':{'name':'write','arguments':json.dumps({'path':'fixture.txt','content':content})}}]}
                 return 'WORKER_EXTENDED_TRACE' if model=='flash-test' else 'FIXER_EXTENDED_TRACE'
             if model == 'sol-review':
+                if mode == 'background':
+                    assert stats.get('paused') and stats['writes_count'].get('flash-test') == 1
                 assert not any(s in history for s in ('WORKER_EXTENDED_TRACE', 'FIXER_EXTENDED_TRACE', 'RAW_TEST_COMMAND_OUTPUT'))
                 assert 'diff --git a/fixture.txt b/fixture.txt' in history
                 stats['review'] += 1
@@ -129,7 +139,6 @@ def scenario(mode='advisory', *, override=False):
         roles = dict(zip(('planner','orchestrator','worker','fixer','reviewer'),(dict(zip(('provider','model'),s.split('/'))) for s in ROLES)))
         cmd = "printf 'RAW_TEST_COMMAND_OUTPUT\\n'; printf 'correct\\n' | cmp -s - fixture.txt"
         opts = {'roles':roles,'checks':[{'name':'output','command':cmd}],'maxFixRounds':0 if mode == 'check' else 2,'sessionTimeoutMs':60000}
-        if not command: opts['approval'] = 'form'
         if workflow:
             roles['worker']['agent'] = 'author'
             roles['reviewer']['agent'] = 'inspector'
@@ -201,7 +210,7 @@ def scenario(mode='advisory', *, override=False):
         transcript = json.dumps(data['messages']) + data['statuses']
         assert run('git','symbolic-ref','HEAD').stdout.strip() == branch
         assert run('git','stash','list').stdout == stash_before
-        if recovery or mode in ('check','cancel','stale','oldplan','dirty','localonly'):
+        if recovery or mode in ('check','manual','stale','oldplan','dirty','localonly'):
             assert run('git','rev-parse','HEAD').stdout.strip() == head_before
             assert run('git','show-ref','--head').stdout == refs_before
             assert (root/'.git/index').read_bytes() == index_bytes
@@ -233,10 +242,9 @@ def scenario(mode='advisory', *, override=False):
             assert not data['sessions'] and not stats['writes'] and not stats['review']
             print('PASS ignored-only plugin configuration refused before role dispatch:', 'explicit' if override else 'built-in')
             return
-        if command:
-            assert not data['forms'] and transcript.count('relay: run started') == 1
-        else:
-            assert 'ready' in transcript
+        assert not data['forms']
+        if not recovery and mode not in ('manual', 'stale', 'oldplan'):
+            assert transcript.count('relay: run started') == 1
         # Child sessions were created with deny-only role profiles; operator rules
         # (agent and policy) are still the base. Read the live sessions back.
         for child in data['sessions']:
@@ -254,13 +262,11 @@ def scenario(mode='advisory', *, override=False):
             assert any(r.get('action') == 'cd' and r.get('effect') == 'deny' for r in rules), rules
             if child.get('metadata', {}).get('relay', {}).get('role') == 'reviewer':
                 assert any(r.get('action') == 'edit' and r.get('effect') == 'deny' for r in rules), rules
-        if recovery or mode in ('cancel', 'stale', 'oldplan'):
+        if recovery or mode in ('manual', 'stale', 'oldplan'):
             assert not data['sessions'] and not stats['writes'] and stats['review'] == 0
             assert 'sol-route' not in stats['routes'] and 'relay: approved' not in data['statuses']
             assert data['fixture'] == ('original\n' if mode != 'stale' else 'new outside edit\n')
-            if mode == 'oldplan':
-                assert 'no complete machine-readable plan found in this Plan session' in data['statuses']
-                assert len(data['forms']) <= 1, data['forms']
+            assert 'relay: run started' not in transcript
             print('PASS', mode + ' before dispatch')
             return
         assert 'relay: approved' in transcript if mode != 'check' else 'fix_exhausted' in transcript and 'relay: approved' not in transcript
@@ -295,16 +301,17 @@ def scenario(mode='advisory', *, override=False):
 
 if __name__ == '__main__':
     scenario('command')
+    scenario('background')
     scenario('command-reload')
     scenario('reload')
-    scenario('replan')
+    scenario('gap')
     scenario('compact')
     scenario('initial')
     scenario('advisory')
     scenario('repair')
     scenario('check')
     scenario('decoy')
-    scenario('cancel')
+    scenario('manual')
     scenario('stale')
     scenario('oldplan')
     scenario('dirty')

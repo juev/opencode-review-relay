@@ -24,7 +24,7 @@ export default Plugin.define({
             void syncRole(data.session, id, input.sessionID).catch(() => {})
           }
         })
-        const roles = createMemo(() => activeRoles(data.session, input.sessionID))
+        const roles = createMemo((previous) => activeRoles(data.session, input.sessionID, data.job, previous), [])
         const open = (sessionID: string) => ui.router.navigate({ type: "session", sessionID })
         const parent = createMemo(() => relayParent(data.session.get(input.sessionID)))
         keymap.layer(() => ({
@@ -34,7 +34,7 @@ export default Plugin.define({
             title: "Approve and run the current Relay plan",
             palette: true,
             slash: { name: "relay-run" },
-            enabled: context.options.approval !== "form" && !parent() && data.session.get(input.sessionID)?.agent === "plan",
+            enabled: !parent() && data.session.get(input.sessionID)?.agent === "plan",
             async run() {
               const sessionID = input.sessionID
               try {
@@ -70,18 +70,27 @@ export default Plugin.define({
           }],
         }))
         return (
-          <Show when={roles().length > 0}>
+          <Show when={roles().length > 0} fallback={
+            <Show when={parent()} keyed>
+              {id => (
+                <box flexShrink={0} paddingLeft={1} onMouseUp={() => open(id)}>
+                  <text fg={theme.text.base}>← Back to Relay</text>
+                </box>
+              )}
+            </Show>
+          }>
             {(_active) => {
               const [now, setNow] = createSignal(Date.now())
               const timer = setInterval(() => setNow(Date.now()), 1000)
               onCleanup(() => clearInterval(timer))
               return (
                 <box flexShrink={0} paddingLeft={1}>
-                  <text fg={theme.text.muted}>Review Relay · /relay</text>
+                  <text fg={theme.text.muted}>{`Review Relay  ·  ${roles().length} active  ·  /relay to open`}</text>
                   <For each={roles()}>{row => (
                     <box flexDirection="row" onMouseUp={() => open(row.id)}>
-                      <text fg={theme.text.base} wrapMode="word" flexShrink={1}>{`● ${row.label}  ${row.model}`}</text>
-                      <text fg={theme.text.muted} flexShrink={0}>{`  ${Math.max(0, Math.floor((now() - row.start) / 1000))}s`}</text>
+                      <text fg={theme.text.base} wrapMode="word" flexShrink={1}>{`● ${row.label}  ·  ${row.activity}`}</text>
+                      <text fg={theme.text.muted} wrapMode="word" flexShrink={1}>{`  ${row.model}`}</text>
+                      <text fg={theme.text.base} flexShrink={0}>{`  ${Math.max(0, Math.floor((now() - row.start) / 1000))}s`}</text>
                     </box>
                   )}</For>
                 </box>

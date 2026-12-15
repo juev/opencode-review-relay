@@ -11,7 +11,7 @@ const messages = async () => (await client.message.list({ sessionID, limit: 100 
 const fixture = () => readFileSync(directory + '/fixture.txt','utf8');
 const info = async () => await client.session.get({ sessionID }, call);
 const denyAll = (rules) => Array.isArray(rules) && rules.some((rule) => rule?.action === '*' && rule?.resource === '*' && rule?.effect === 'deny');
-const approvalForms = async () => (await client.session.form.list({ sessionID }, call)).filter(f => f.metadata?.relay?.kind === 'plan-approval');
+const relayForms = async () => (await client.session.form.list({ sessionID }, call)).filter(f => f.metadata?.relay);
 const inbox = async () => (await client.session.inbox.list({ sessionID }, call)).map(m => JSON.stringify(m));
 const statuses = async () => (await inbox()).join('\n');
 async function output() {
@@ -22,7 +22,7 @@ async function output() {
     ? (await client.message.list({ sessionID: author.id, limit: 100 }, call)).data
         .filter(m => m.type === 'user').map(m => m.metadata?.relay?.phase)
     : [];
-  console.log(JSON.stringify({ messages: await messages(), statuses: await statuses(), fixture: fixture(), forms: (await approvalForms()).map(f => f.id), sessions, turns }));
+  console.log(JSON.stringify({ messages: await messages(), statuses: await statuses(), fixture: fixture(), forms: (await relayForms()).map(f => f.id), sessions, turns }));
 }
 const pluginActive = async () => {
   try {
@@ -52,10 +52,6 @@ async function planTurn(text) {
   if (mode === 'initial' && (await messages()).some(m => m.type === 'agent-switched')) {
     throw new Error('Expected a direct Plan start without an agent switch');
   }
-}
-async function expectGated() {
-  const parent = await info();
-  if (!denyAll(parent.permissions)) throw new Error('Build was not gated while the approval form was open');
 }
 async function expectRestored() {
   await until(async () => !denyAll((await info()).permissions), 'permission restore');
@@ -90,70 +86,49 @@ if (mode === 'dirty') {
   await until(async () => (await inbox()).filter(refused).length >= 2, 'second dirty entry refusal');
 } else {
   await planTurn(task);
+  const request = runRequest(sessionID, (await messages()).reverse());
+  const relay = client.rpc(relayRpc);
+  const run = () => relay.run(request, { ...call, location: { directory } });
+  if (fixture() !== 'original\n') throw new Error('unexpected write before command');
   if (mode === 'compact') {
     await client.session.compact({ sessionID }, call);
     await client.experimental.session.wait({ sessionID }, call);
     await until(async () => (await messages()).some(m => m.type === 'compaction' && m.status === 'completed'), 'compaction');
   }
-  if (['reload', 'replan', 'command-reload'].includes(mode)) {
+  if (['reload', 'gap', 'command-reload'].includes(mode)) {
     await client.location.reload({ location: { directory } }, call);
     await until(async () => (await pluginActive())?.state?.status === 'active', 'Relay reload');
     // A rename between checkpoint and exit breaks durable event adjacency.
-    if (mode === 'replan') await client.session.update({ sessionID, title: 'After reload' }, call);
+    if (mode === 'gap') await client.session.update({ sessionID, title: 'After reload' }, call);
   }
-  if (mode.startsWith('command')) {
-    const request = runRequest(sessionID, (await messages()).reverse());
-    const relay = client.rpc(relayRpc);
-    const result = await relay.run(request, { ...call, location: { directory } });
-    if (result.error) throw new Error(result.error);
-    await until(async () => /PARENT_RESUMED|relay: (failed|stopped)/.test(JSON.stringify(await messages()) + await statuses()), 'command handoff');
-    if ((await info()).agent !== 'build' || (await client.session.form.list({ sessionID }, call)).length) {
-      throw new Error('Expected a direct handoff to Build without a form');
+  if (mode === 'manual' || mode === 'oldplan') await switchTo('build');
+  if (mode === 'oldplan') await switchTo('plan');
+  if (mode === 'stale') writeFileSync(directory + '/fixture.txt', 'new outside edit\n');
+  if (mode === 'reload') {
+    await client.session.prompt({ sessionID, text: 'Revise the plan.' }, call);
+    await client.experimental.session.wait({ sessionID }, call);
+    Object.assign(request, runRequest(sessionID, (await messages()).reverse()));
+  }
+  const refusal = {
+    gap: /session changed after the saved Plan/,
+    reload: /snapshot|history/,
+    stale: /source_changed|source changed|dirty|clean Git|changed since/i,
+    oldplan: /final relay-plan|transcript changed/,
+    compact: /compaction checkpoint/,
+  }[mode];
+  if (refusal) {
+    const result = await run();
+    if (!refusal.test(result.error) || (await info()).agent !== 'plan' || denyAll((await info()).permissions)) {
+      throw new Error(`Expected an unlocked Plan refusal: ${JSON.stringify(result)}`);
     }
-    if (!(await relay.run(request, { ...call, location: { directory } })).error) throw new Error('Accepted duplicate approval');
-  } else await confirmForm();
+  } else if (mode === 'manual') {
+    if ((await info()).agent !== 'build' || !(await run()).error) throw new Error('Expected a manual Build switch');
+  } else {
+    const result = await run();
+    if (result.error) throw new Error(result.error);
+    if ((await info()).agent !== 'build' || !(await run()).error) throw new Error('Expected exactly one Build handoff');
+    await until(async () => /PARENT_RESUMED|relay: (failed|stopped)/.test(JSON.stringify(await messages()) + await statuses()), 'command handoff');
+  }
 }
 await expectRestored();
 await output();
-
-async function confirmForm() {
-  await switchTo('build');
-  if (mode === 'replan' || mode === 'compact') {
-    const form = await until(async () => (await client.session.form.list({ sessionID }, call))
-      .find(f => f.metadata?.relay?.kind === 'replan'), 'Replan');
-    await expectGated();
-    if ((await approvalForms()).length) throw new Error('Unverified plan offered');
-    await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: 'replan' } }, call);
-    await expectRestored();
-    const next = await until(async () => (await client.session.list({}, call)).data
-      .find(s => s.id !== sessionID && s.title.startsWith('Replan')), 'new Plan session');
-    if (next.agent !== 'plan' || next.parentID || next.location.directory !== directory) throw new Error('invalid Replan location');
-    sessionID = next.id;
-    await until(async () => (await messages()).some(m => m.type === 'user' && m.text.includes(task)), 'replanned task');
-    await client.experimental.session.wait({ sessionID }, call);
-    await switchTo('build');
-  }
-  const form = await until(async () => (await approvalForms())[0], 'plan approval');
-  const expected = { workflow: 'make -f Makefile test', check: 'npm test' }[mode];
-  if (expected && !form.fields[0].description.includes(expected)) throw new Error(`missing check: ${expected}`);
-  if (fixture() !== 'original\n') throw new Error('unexpected write before approval');
-  await expectGated();
-  if (mode === 'stale') writeFileSync(directory + '/fixture.txt', 'new outside edit\n');
-  const cancel = ['cancel', 'oldplan', 'reload', 'replan', 'compact'].includes(mode);
-  await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: cancel ? 'cancel' : 'run' } }, call);
-  const terminal = cancel ? /plan discarded/ : mode === 'stale' ? /refusing to start.*source changed/ : /relay: (approved|failed|stopped)/;
-  if (!cancel && mode !== 'stale' && mode !== 'check') {
-    await until(async () => /PARENT_RESUMED|relay: (failed|stopped)/.test(JSON.stringify(await messages()) + await statuses()), 'resumed parent');
-  } else await until(async () => terminal.test(await statuses()), 'review relay');
-  if (mode === 'oldplan') {
-    await expectRestored();
-    const before = (await approvalForms()).map(f => f.id);
-    // A fresh Plan entry with no new plan must not resurrect the cancelled one.
-    await switchTo('plan');
-    await switchTo('build');
-    await until(async () => /no complete machine-readable plan found in this Plan session/.test(await statuses()), 'no-plan refusal');
-    const after = (await approvalForms()).map(f => f.id);
-    if (after.some(id => !before.includes(id))) throw new Error('an older plan was offered again');
-  }
-  if (cancel && fixture() !== 'original\n') throw new Error('cancel changed the fixture');
-}

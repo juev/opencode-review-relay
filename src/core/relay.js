@@ -30,7 +30,7 @@ import { advisoryFindings, blockingFindings, combineReviews } from "./review.js"
  *   ports: {
  *     work(input: object): Promise<void>,
  *     review(input: object): Promise<string>,
- *     note?(text: string): void,
+ *     note?(text: string, label: string): void,
  *   },
  * }} input
  */
@@ -145,6 +145,7 @@ export async function runRelay(input) {
       note(
         `relay: ${label} review found ${blockers.length} blocking issue(s)` +
           (advisoryCount > 0 ? ` and ${advisoryCount} advisory finding(s)` : ""),
+        `${label} · ${blockers.length} blocker${blockers.length === 1 ? "" : "s"}`,
       )
       if (!config.fixer) {
         fail("fixer_not_configured", `${label}: ${blockers.length} blocker(s) but no fixer role is configured`)
@@ -171,7 +172,8 @@ export async function runRelay(input) {
       if (candidate === before) fail("no_progress", `${label}: generation undid the repair`)
       fixRounds += 1
       if (step) step.fixes += 1
-      note(`relay: ${label} fix ${step ? step.fixes : fixRounds} applied`)
+      const round = step ? step.fixes : fixRounds
+      note(`relay: ${label} fix ${round} applied`, `${label} · Fix ${round} applied`)
       outcome = await observe()
     }
   }
@@ -197,7 +199,7 @@ export async function runRelay(input) {
     if (after === before) fail("no_progress", `${step.id}: the worker changed nothing`)
     candidate = await generate(after)
     if (candidate === before) fail("no_progress", `${step.id}: generation undid the worker's changes`)
-    note(`relay: ${step.id} worker finished (tree ${short(candidate)})`)
+    note(`relay: ${step.id} worker finished (tree ${short(candidate)})`, `${step.id} · Worker finished`)
 
     const outcome = await repair(step, { includeChecks: checksRequired && pending.length === 1 })
     step.status = "done"
@@ -216,6 +218,7 @@ export async function runRelay(input) {
     receipts.push(receipt)
     note(
       `relay: ${step.id} done — checks ${receipt.checks}, blocking ${receipt.blocking}, advisories ${receipt.advisories}, fixes ${receipt.fixes}`,
+      `${step.id} · Review passed`,
     )
   }
 

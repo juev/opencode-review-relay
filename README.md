@@ -28,13 +28,13 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 ## Run a plan
 
 1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Start directly in **Plan** or switch to **Plan** before the first prompt. Keep the session in that directory.
-2. Discuss the plan and ask for a final proposal. While still in **Plan**, enter `/relay-run` in the terminal. This approves the latest completed proposal and starts Relay without a confirmation form. Relay selects Build and blocks its tools during the run.
+2. Discuss the plan and ask for a final proposal. While still in **Plan**, enter `/relay-run` in the terminal. This approves the latest completed proposal. Relay verifies it, selects Build and blocks Build’s tools during the run.
 3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. All steps share `maxFixRounds` (default: 3).
 4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
 
 The terminal hides the `relay-plan` JSON in rendered Markdown. To inspect the steps before approval, set `session.markdown` to `"source"` in `~/.config/opencode/cli.json`. If the last answer has no complete plan, ask Plan to restate it.
 
-Switching to Build yourself leaves Plan without starting Relay or opening a form. For clients without the terminal command, set `"approval": "form"` in the plugin options. In this mode, switch to Build and choose **Run relay** in the form. The default is `"command"`.
+Switching to Build yourself leaves Plan without starting Relay. If you configured `"approval": "form"`, remove that option before upgrading. Relay now accepts only `"command"`, the default.
 
 Local edits or a change to the original branch or commit can block apply. Preserve your edits and start from a clean checkout before trying again. If apply is refused after review, the relay reports where it kept the reviewed commit.
 
@@ -42,13 +42,13 @@ Local edits or a change to the original branch or commit can block apply. Preser
 
 After a plugin reload, use `/relay-run` without sending another message. Relay can recover a completed plan if the checkout, plan and instructions still match and no other session event intervened.
 
-If Relay offers **Replan**, check the task and directory in the form. Replan opens a fresh Plan session in that checkout and sends the task with the previous proposal when available. Follow the session ID in the original chat. Review and approve the new plan there. If the task or directory is unclear, open Plan in the intended checkout and submit the task again.
+If Relay cannot verify the snapshot or the session’s original directory, the terminal shows the reason. Start a fresh session in Plan in the intended checkout and submit the task again. Relay never copies the conversation to another session.
 
 ## Watch a run in the terminal
 
-The same plugin entry loads a live **Review Relay** block above the parent session's prompt. Each running role shows its step (when applicable), stage, model ID and elapsed seconds. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model. Rows disappear when the role stops.
+The **Review Relay** panel above the prompt shows each active role, its position in the plan, current activity, tool call count, model and elapsed time. For example, `2/4  docs Worker · Patching · 3 tool calls` means the worker is editing the second step of four. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model. Rows disappear when the role stops. The chat shows milestones such as `Relay · S1 · Review passed` and `Relay · Changes staged`.
 
-Click a row or use `/relay` to choose an active session. Use `/relay` there to return to the parent. Opening a role shows its normal OpenCode transcript; the progress block itself never copies prompts, command arguments, output or diffs into the parent chat. Navigation does not pause the run.
+Click a row or use `/relay` to choose an active session. To return to the parent, click **← Back to Relay** above the prompt or use `/relay`. Opening a role shows its normal OpenCode transcript; the progress block itself never copies prompts, command arguments, output or diffs into the parent chat. Navigation does not pause the run.
 
 ## Upgrading from 0.2.0
 
@@ -68,7 +68,7 @@ Use `dependsOn: []` for independent steps that write different files. Omitting t
 
 ## Checks and logs
 
-To use one configuration across projects, put the plugin entry in `~/.config/opencode/opencode.jsonc` and set `"checks": "auto"`. Relay reads tracked files at the root of the Git snapshot taken on Plan entry. Use `"approval": "form"` to preview the detected commands before approving them.
+To use one configuration across projects, put the plugin entry in `~/.config/opencode/opencode.jsonc` and set `"checks": "auto"`. Relay reads tracked files at the root of the Git snapshot taken on Plan entry.
 
 | Project files | Final checks |
 | --- | --- |

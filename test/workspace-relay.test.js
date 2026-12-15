@@ -93,7 +93,14 @@ test("native plan must contain a single final block and backward dependencies", 
 test("independent Git stages are isolated and merged before required checks and final review", async () => {
   const f = fixture()
   const notes = []
-  const result = await runWorkspaceRelay({ ...f, plan, config, note: (text) => notes.push(text) })
+  const labels = []
+  const result = await runWorkspaceRelay({ ...f, plan, config, note: (text, label) => {
+    notes.push(text)
+    labels.push(label)
+  } })
+  assert.equal(labels[0], "Starting S1, S2")
+  assert.ok(labels.includes("S3 · Review passed"))
+  assert.equal(labels.at(-1), "Changes staged")
   assert.equal(result.status, "approved")
   assert.deepEqual(f.worked.map(([id, base]) => [id, base]), [["S1", "base"], ["S2", "base"], ["S3", "baseS1S2"]])
   assert.equal(new Set(f.worked.map(([, , root]) => root)).size, 3)
