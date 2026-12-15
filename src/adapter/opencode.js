@@ -342,11 +342,11 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
     },
 
     /** @param {object} input */
-    async review({ plan, steps, diff, truncated, files, focus }) {
+    async review({ plan, steps, diff, files, focus }) {
       return await runSession({
         role: "reviewer",
         title: `relay · ${focus} review`,
-        prompt: reviewerPrompt({ task: plan.task, steps, diff, truncated, files, focus }),
+        prompt: reviewerPrompt({ task: plan.task, steps, diff, files, focus }),
         metadata: { phase: "review", focus, step: focus === "integration" ? null : steps[0]?.id ?? null },
       })
     },
@@ -355,11 +355,11 @@ export function createOpencodeHost({ ctx, config, parentSessionID, repoRoot, rul
       /** @returns {Promise<string>} */
       tree: async (baseTree) => await worktreeTree(repoRoot, { baseTree }),
       /**
-       * @param {{ baseTree: string, maxBytes: number }} input
+       * @param {{ baseTree: string }} input
        */
-      snapshot: async ({ baseTree, maxBytes }) => {
+      snapshot: async ({ baseTree }) => {
         const tree = await worktreeTree(repoRoot, { baseTree })
-        const diff = await diffTrees(repoRoot, baseTree, tree, { maxBytes })
+        const diff = await diffTrees(repoRoot, baseTree, tree)
         return { tree, diff }
       },
       /** @returns {Promise<Array<{ name: string, ok: boolean, tail: string }>>} */

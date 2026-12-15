@@ -25,7 +25,6 @@
         // For global use, omit the npm prepare step and replace the list below with "auto".
         "checks": [{ "name": "unit", "kind": "test", "command": "npm test", "timeoutMs": 600000 }],
         "maxFixRounds": 3,
-        "maxDiffBytes": 120000,
         "maxSteps": 12,
         "maxParallel": 2,
         "sessionTimeoutMs": 1800000,

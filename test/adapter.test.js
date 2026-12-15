@@ -145,7 +145,7 @@ test("role sessions use their models and the real checkout directory, never a pa
     findings: [],
     candidateTree: "tree-id",
   })
-  await host.review({ plan: { task: "t", steps: [] }, steps: [], diff: "diff", truncated: false, files: [] })
+  await host.review({ plan: { task: "t", steps: [] }, steps: [], diff: "diff", files: [] })
   assert.deepEqual(fake.created[0].model, { providerID: "flash", id: "flash-2" })
   assert.deepEqual(fake.created[1].model, { providerID: "flash", id: "flash-2-fix" })
   assert.deepEqual(fake.created[2].model, { providerID: "sol", id: "sol-1" })

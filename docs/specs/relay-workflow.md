@@ -67,6 +67,9 @@ jobs left before reading the answer or snapshotting the stage. Each continuation
 shares the original `sessionTimeoutMs` deadline. A timeout stops the run.
 
 Each reviewer works in a fresh read-only session on the same tree.
+Relay sends the full Git diff and all changed paths in one prompt per reviewer.
+Step reviews compare against the start of the wave. Integration review compares
+against the starting commit. Relay ignores `maxDiffBytes` in older configurations.
 All reviewers must finish before a repair or cleanup. A malformed response,
 an incomplete diff or a changed tree prevents approval. Blocker, critical and
 high findings require repair. Medium and low findings go into the report; omit
@@ -75,7 +78,9 @@ to the step tree, separate from the final verdict.
 
 The first step repair goes back to the author in the same
 stage. Further repairs and final integration fixes use fresh sessions.
-The run shares one repair budget.
+Each step and the final integration review have independent `maxFixRounds`
+limits. The report counts completed repairs across all stages. If the provider
+rejects the prompt, Relay keeps the draft and stops without requesting a repair.
 Preparation may populate ignored dependencies. Generation runs before the
 review snapshot; checks must leave that snapshot unchanged.
 
@@ -96,6 +101,11 @@ Build permissions and starts no worker. All final checks must pass before
 staging.
 
 ## Delivery
+
+On a failed step, merge conflict or final review failure, Relay keeps available
+draft snapshots in the private Git store. It waits for parallel steps to settle
+and retains their separate results. The failure report identifies the draft
+and its baseline. Drafts never authorize staging or resuming Build.
 
 Relay stages the reviewed result without
 moving the branch. A pre-existing `SQUASH_MSG` blocks staging. On refusal,

@@ -57,7 +57,7 @@ test("candidate tree covers tracked edits, untracked files and deletions but not
   assert.notEqual(candidate, head.tree)
   assert.equal(candidate, await worktreeTree(root))
 
-  const diff = await diffTrees(root, head.tree, candidate, { maxBytes: 100_000 })
+  const diff = await diffTrees(root, head.tree, candidate)
   assert.equal(diff.truncated, false)
   assert.match(diff.text, /diff --git a\/a\.txt b\/a\.txt/)
   assert.match(diff.text, /\+one changed/)
@@ -90,7 +90,7 @@ test("the user index is never modified, including staged content", async (t) => 
   assert.match(statusBefore, /^M  a\.txt/m)
 
   const candidate = await worktreeTree(root, { baseTree: head.tree })
-  const diff = await diffTrees(root, head.tree, candidate, { maxBytes: 100_000 })
+  const diff = await diffTrees(root, head.tree, candidate)
 
   assert.equal(git(root, "ls-files", "-s"), indexBefore)
   assert.equal(git(root, "status", "--porcelain"), statusBefore)
@@ -115,13 +115,15 @@ test("the temporary index directory is removed after fingerprinting", async (t) 
   assert.deepEqual(await readdir(tmpRoot), [])
 })
 
-test("truncation is explicit and bounded", async (t) => {
+test("review includes the complete patch and more than 500 changed paths", async (t) => {
   const root = await makeRepo(t)
   const head = await headInfo(root)
-  await writeFile(path.join(root, "a.txt"), `${"x".repeat(5000)}\n`)
+  await Promise.all(Array.from({ length: 500 }, (_, i) => writeFile(path.join(root, `file-${i}`), "new\n")))
+  const last = "строка".repeat(11_000)
+  await writeFile(path.join(root, "z.txt"), `${last}\n`)
   const candidate = await worktreeTree(root, { baseTree: head.tree })
-  const diff = await diffTrees(root, head.tree, candidate, { maxBytes: 400 })
-  assert.equal(diff.truncated, true)
-  assert.match(diff.text, /diff truncated/)
-  assert.ok(diff.text.length < 1000)
+  const diff = await diffTrees(root, head.tree, candidate)
+  assert.equal(diff.files.length, 501)
+  assert.deepEqual(diff.files.at(-1), { status: "A", path: "z.txt" })
+  assert.ok(diff.text.endsWith(`+${last}\n`))
 })

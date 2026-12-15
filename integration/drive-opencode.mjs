@@ -9,6 +9,7 @@ const call = { signal: AbortSignal.timeout(50_000) };
 let sessionID;
 const messages = async () => (await client.message.list({ sessionID, limit: 100 }, call)).data;
 const fixture = () => readFileSync(directory + '/fixture.txt','utf8');
+const initialFixture = fixture();
 const info = async () => await client.session.get({ sessionID }, call);
 const denyAll = (rules) => Array.isArray(rules) && rules.some((rule) => rule?.action === '*' && rule?.resource === '*' && rule?.effect === 'deny');
 const relayForms = async () => (await client.session.form.list({ sessionID }, call)).filter(f => f.metadata?.relay);
@@ -89,7 +90,7 @@ if (mode === 'dirty') {
   const request = runRequest(sessionID, (await messages()).reverse());
   const relay = client.rpc(relayRpc);
   const run = () => relay.run(request, { ...call, location: { directory } });
-  if (fixture() !== 'original\n') throw new Error('unexpected write before command');
+  if (fixture() !== initialFixture) throw new Error('unexpected write before command');
   if (mode === 'compact') {
     await client.session.compact({ sessionID }, call);
     await client.experimental.session.wait({ sessionID }, call);
