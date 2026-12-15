@@ -34,6 +34,12 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 
 Local edits or a change to the original branch or commit can block apply. Preserve your edits and start from a clean checkout before trying again. If apply is refused after review, the relay reports where it kept the reviewed commit.
 
+### If Plan was interrupted
+
+After a plugin reload, switch from Plan to Build without sending another message. Relay can recover a completed plan when the switch immediately follows that turn and the checkout, plan and instructions still match. If Build is already running, Relay requests an interrupt and waits for idle before showing a form.
+
+If Relay offers **Replan**, check the task and directory in the form. Replan opens a fresh Plan session in that checkout and sends the task with the previous proposal when available. Follow the session ID in the original chat. Review the new plan, switch to Build and choose **Run relay** to start workers. If the task or directory is unclear, open Plan in the intended checkout and submit the task again.
+
 ## Watch a run in the terminal
 
 The same plugin entry loads a live **Review Relay** block above the parent session's prompt. Each running role shows its step (when applicable), stage, model ID and elapsed seconds. Parallel reviews have separate rows. The first repair shows **Fixer** with the original author's model. Rows disappear when the role stops.
