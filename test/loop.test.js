@@ -33,6 +33,7 @@ async function makeRepo(t) {
 }
 
 const options = {
+  approval: "form",
   roles: {
     orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },

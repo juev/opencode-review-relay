@@ -9,8 +9,21 @@ When a session starts in Plan, Relay binds the first user message and takes
 the Git snapshot before the first model response. An explicit switch to Plan
 starts a new snapshot and supersedes any earlier plan. Relay never treats the
 checkout at exit as evidence of its state at entry.
-Both paths require a verified session creation, an unchanged source and an
-explicit **Run relay** reply to the current approval form.
+Both paths require a verified session creation, an unchanged source and
+explicit approval.
+
+By default, `/relay-run` in an idle Plan session approves the final answer.
+The terminal sends the session ID, answer ID, plan hash and answer text hash
+to the server. An unfinished answer or a newer user turn prevents approval.
+The server checks the transcript, selects Build, gates the parent and checks
+the plan, rules and source again before dispatch. Concurrent requests for
+the same session cannot start a second run.
+
+A manual switch leaves Plan without interrupting Build or opening a form.
+Chat text and model output cannot invoke the command. The command uses
+OpenCode RPC, so clients and plugins with server access are trusted callers.
+With `"approval": "form"`, Relay rejects the command and requires **Run relay**
+on the form it opens when leaving Plan.
 
 ### Recovery before approval
 
@@ -25,15 +38,14 @@ After a reload, the Build switch must be the next durable event for that
 session. Relay consumes the record, opens the checkout again and checks the
 branch, HEAD, Git directory and clean tree. The plan must still match its
 message and the applicable instruction files must reproduce the captured
-rules exactly. The new form requires its own confirmation. Relay does not
-resume an old approval or an interrupted worker.
+rules exactly. Relay never restores an approval or resumes an interrupted worker.
 
 Relay matches the instructions in the request that produced the plan.
 Later notices about Build’s tools or agent do not change that request.
 A project rule update or a newly discovered instruction file invalidates
 the plan, even while the approval form is open.
 
-If Build is busy at the switch, Relay requests an interrupt. It waits for
+In form mode, if Build is busy at the switch, Relay requests an interrupt. It waits for
 an idle timestamp at or after the start of that turn. A late stop event can
 resume the handoff once. A different turn or agent cancels the wait.
 
@@ -78,20 +90,20 @@ review snapshot; checks must leave that snapshot unchanged.
 The operator supplies a non-empty `checks` list or selects `"auto"`. An
 explicit list bypasses discovery. In automatic mode, Relay selects the
 [documented commands](../../README.md#checks-and-logs) from the Plan baseline
-and binds them to the approval form. Repairs reuse that list. Commands run
+and binds them to the run. Repairs reuse that list. Commands run
 against the candidate, so changes to recipes or npm scripts affect what runs.
 
 Discovery reads regular files at the Git root. It reads at most 1 MiB each
 from `Makefile` and `package.json`. It recognizes literal single-target
 Make rules without evaluating includes, variables or conditions. A `.PHONY`
 declaration alone does not count. Use explicit checks for dynamic rules.
-If discovery fails or cannot select a test, Relay offers no form, restores
+If discovery fails or cannot select a test, Relay restores
 Build permissions and starts no worker. All final checks must pass before
 staging.
 
 ## Delivery
 
-The approval form explains that Relay stages the reviewed result without
+Relay stages the reviewed result without
 moving the branch. A pre-existing `SQUASH_MSG` blocks staging. On refusal,
 Relay reports the private recovery store. Only successful staging can
 resume the original idle Build session.
@@ -103,5 +115,6 @@ Exercise independent steps followed by a dependent step, conflicting paths,
 a failed check, a blocking review followed by a clean re-review, and an
 advisory-only review. Compare HEAD, index and raw file contents before and
 after staging. Refuse stale sources and collisions with ignored files.
-Run the integration driver against OpenCode 2.5.1 to check session identity,
+Run the integration driver against OpenCode 2.5.1 to check `/relay-run` before
+and after a reload, duplicate rejection, form mode, session identity,
 permissions, role prompts and the absence of transcripts in parent messages.

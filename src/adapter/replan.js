@@ -35,8 +35,8 @@ export function replanInput(messages, rememberedTask) {
   return { task, prompt: prompt.length <= MAX_TASK_CHARS ? prompt : task, exitID: messages[exit].id }
 }
 
-export function canReplan(ctx, info, directory) {
-  return info?.agent === "build" && !info.parentID && !info.fork && !info.metadata?.relay?.parentSessionID &&
+export function isParentAt(ctx, info, directory, agent) {
+  return info?.agent === agent && !info.parentID && !info.fork && !info.metadata?.relay?.parentSessionID &&
     !info.revert && sameDirectory(directory, ctx.location.directory) &&
     sameDirectory(directory, info.location?.directory) && info.location.workspaceID === ctx.location.workspaceID
 }
