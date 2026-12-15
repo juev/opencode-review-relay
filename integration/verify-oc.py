@@ -33,7 +33,8 @@ def expected_tree(run, base, changes):
 
 def scenario(mode='advisory', *, override=False):
     recovery = mode in ('reload', 'replan', 'compact')
-    assert recovery or mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
+    command = mode in ('command', 'command-reload')
+    assert recovery or command or mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
@@ -95,7 +96,7 @@ def scenario(mode='advisory', *, override=False):
                     if decoy and done == 1:
                         # A stage copy of an instruction file must never become policy.
                         return {'tool_calls':[{'index':0,'id':'call_agents_'+model,'type':'function','function':{'name':'write','arguments':json.dumps({'path':'AGENTS.md','content':'CANDIDATE_ONLY_RULE\n'})}}]}
-                    content = 'correct\n' if mode in ('initial','advisory','decoy') or model == 'flash-fix' or repair else 'defective\n'
+                    content = 'correct\n' if command or mode in ('initial','advisory','decoy') or model == 'flash-fix' or repair else 'defective\n'
                     return {'tool_calls':[{'index':0,'id':'call_fixture_'+model+str(done),'type':'function','function':{'name':'write','arguments':json.dumps({'path':'fixture.txt','content':content})}}]}
                 return 'WORKER_EXTENDED_TRACE' if model=='flash-test' else 'FIXER_EXTENDED_TRACE'
             if model == 'sol-review':
@@ -128,6 +129,7 @@ def scenario(mode='advisory', *, override=False):
         roles = dict(zip(('planner','orchestrator','worker','fixer','reviewer'),(dict(zip(('provider','model'),s.split('/'))) for s in ROLES)))
         cmd = "printf 'RAW_TEST_COMMAND_OUTPUT\\n'; printf 'correct\\n' | cmp -s - fixture.txt"
         opts = {'roles':roles,'checks':[{'name':'output','command':cmd}],'maxFixRounds':0 if mode == 'check' else 2,'sessionTimeoutMs':60000}
+        if not command: opts['approval'] = 'form'
         if workflow:
             roles['worker']['agent'] = 'author'
             roles['reviewer']['agent'] = 'inspector'
@@ -231,7 +233,10 @@ def scenario(mode='advisory', *, override=False):
             assert not data['sessions'] and not stats['writes'] and not stats['review']
             print('PASS ignored-only plugin configuration refused before role dispatch:', 'explicit' if override else 'built-in')
             return
-        assert 'ready' in transcript
+        if command:
+            assert not data['forms'] and transcript.count('relay: run started') == 1
+        else:
+            assert 'ready' in transcript
         # Child sessions were created with deny-only role profiles; operator rules
         # (agent and policy) are still the base. Read the live sessions back.
         for child in data['sessions']:
@@ -286,9 +291,11 @@ def scenario(mode='advisory', *, override=False):
             assert author['model']['id'] == 'flash-test' and author['metadata']['relay']['step'] == 'S1'
             assert stats['routes'].count('astra-test') == 2
         assert 'sol-route' not in stats['routes']
-        print('PASS', {'initial':'direct Plan start','advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
+        print('PASS', mode if command else {'initial':'direct Plan start','advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
 
 if __name__ == '__main__':
+    scenario('command')
+    scenario('command-reload')
     scenario('reload')
     scenario('replan')
     scenario('compact')

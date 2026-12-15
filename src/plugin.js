@@ -2,12 +2,9 @@
  * Native Plan → relay handoff.
  *
  * The built-in Plan agent stays the planner. A Plan-only context hook appends
- * the machine-readable plan contract. When the user leaves Plan, the plugin
- * binds the actual current Plan entry, its entry-time source snapshot and the
- * plan message, gates the parent session against the newly selected Build
- * agent, and only then offers an approval form. Only an explicit form reply
- * starts the relay; merely switching agents never does. The parent session is
- * locked down while the form is open and for the duration of the relay.
+ * the machine-readable plan contract. /relay-run binds the visible response
+ * to the current entry and its source snapshot. The optional form workflow
+ * binds the same evidence on exit. Both gate the parent before dispatch.
  */
 
 import { ACTIVE_LOCATIONS, createOpencodeHost, registerRoleAgents } from "./adapter/opencode.js"
@@ -24,18 +21,18 @@ import {
 } from "./adapter/opencode-rules.js"
 import { ROLE_STAGES, stageTargets, stageViolation } from "./adapter/opencode-stage.js"
 import { checkpoints, planKey, recoverRules, sequence, sourceKey } from "./adapter/plan-checkpoint.js"
-import { canReplan, createReplanForm, replanInput, startReplan, taskText } from "./adapter/replan.js"
+import { createReplanForm, isParentAt, replanInput, startReplan, taskText } from "./adapter/replan.js"
 import { parseConfig } from "./config.js"
 import { detectChecks } from "./core/auto-checks.js"
 import { nativePlanInstructions, parseNativePlan, planHash } from "./core/plan.js"
 import { approvalMessages } from "./core/relay.js"
 import { RelayError } from "./errors.js"
+import { matchesCommand, proposalText, relayRpc, runRequest } from "./run-command.js"
 
 export const PLUGIN_ID = "review-relay"
 export const PLAN_AGENT = "plan"
 const STORAGE_LIMIT = 1500
 const ASSISTANT_TEXT_LIMIT = 400_000
-const PLAN_FENCE = /```relay-plan[ \t]*\r?\n/
 const PLAN_ENTRY_RETRIES = 6
 const PLAN_ENTRY_RETRY_MS = 25
 const IDLE_CONFIRM_MS = 5000
@@ -77,7 +74,7 @@ function clipped(text) {
  * @param {string} sessionID
  * @param {string} text
  */
-async function notify(ctx, sessionID, text) {
+async function postStatus(ctx, sessionID, text) {
   // resume:false is deliberate. A resuming synthetic message would wake the
   // newly selected Build agent and let it execute while the relay runs.
   try {
@@ -85,23 +82,6 @@ async function notify(ctx, sessionID, text) {
   } catch (error) {
     console.warn(`relay: could not post status to the parent session: ${error?.message ?? error}`)
   }
-}
-
-/**
- * Find the latest proposal before checking completion. An interrupted revision
- * with a fence must invalidate the previous proposal, not disappear from view.
- * @param {any} message
- * @returns {string | null}
- */
-function proposalText(message) {
-  if (!message || message.type !== "assistant") return null
-  if (message.agent !== PLAN_AGENT || message.finish === "tool-calls") return null
-  const text = (Array.isArray(message.content) ? message.content : [])
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n")
-    .trim()
-  return PLAN_FENCE.test(text) ? text : null
 }
 
 /**
@@ -603,6 +583,14 @@ export function createDefinition(dependencies = {}) {
 
       /** @type {Map<string, any>} */
       const sessions = new Map()
+      // Non-resuming status messages can stay in the inbox. Return a refusal
+      // to the invoking terminal as well, without waiting for the workers.
+      const commands = new Map()
+      const notify = (host, sessionID, text) => {
+        const reply = commands.get(sessionID)
+        if (reply) reply.reason = clipped(text)
+        return postStatus(host, sessionID, text)
+      }
       const checkpoint = checkpoints(ctx)
       // Instruction state captured from each Plan request, per parent session.
       // Captures carry their Plan entry id, so an older entry's rules never apply.
@@ -1044,7 +1032,7 @@ export function createDefinition(dependencies = {}) {
           const info = await ctx.session.get({ sessionID })
           const messages = chronological(await ctx.session.context({ sessionID }))
           const input = replanInput(messages, state.task)
-          if (!input || !canReplan(ctx, info, directory) || isBusy(info) || state.moved ||
+          if (!input || !isParentAt(ctx, info, directory, "build") || isBusy(info) || state.moved ||
               messages.some(m => m.type === "location-switched")) {
             await notify(ctx, sessionID, manual)
             return
@@ -1074,12 +1062,13 @@ export function createDefinition(dependencies = {}) {
           const info = await ctx.session.get({ sessionID })
           const messages = chronological(await ctx.session.context({ sessionID }))
           const input = replanInput(messages, state.task)
-          if (!canReplan(ctx, info, pending.directory) || isBusy(info) ||
+          if (!isParentAt(ctx, info, pending.directory, "build") || isBusy(info) ||
               input?.exitID !== pending.input.exitID || input?.prompt !== pending.input.prompt ||
               messages.some(m => m.type === "location-switched")) throw new Error("the source session changed")
           await state.workspace.verifySource()
           const id = await startReplan(ctx, pending, { ...info, permissions: state.previousPermissions })
-          await notify(ctx, sessionID, `relay: open the new Plan session with opencode -s ${id} in ${pending.directory}. Review its plan before choosing Run relay.`)
+          const action = config.approval === "command" ? "using /relay-run" : "choosing Run relay"
+          await notify(ctx, sessionID, `relay: open the new Plan session with opencode -s ${id} in ${pending.directory}. Review its plan before ${action}.`)
         } catch (error) {
           await notify(ctx, sessionID, `relay: Replan failed. Open a fresh Plan session in the intended checkout and submit the task again. ${errorLine(error)}`)
         } finally {
@@ -1088,15 +1077,8 @@ export function createDefinition(dependencies = {}) {
         }
       }
 
-      /**
-       * Bind the current Plan entry, source snapshot and plan message, then gate
-       * the parent session before showing the form. The gate stays in place for
-       * as long as the form is open, so the newly selected Build agent cannot
-       * write while the user decides. Every failure restores or keeps the safe
-       * state and offers nothing.
-       * @param {any} state
-       */
-      const offerApproval = async (state) => {
+      // Both approval paths bind the same evidence under the parent gate.
+      const offerApproval = async (state, command) => {
         if (disposed || state.pending || state.running || state.locked) return
         if (configError) {
           state.planEntry = null
@@ -1123,7 +1105,7 @@ export function createDefinition(dependencies = {}) {
         } catch (error) {
           info = null
         }
-        if (!info) {
+        if (!info || (command && info.agent !== "build")) {
           state.planEntry = null
           await notify(ctx, state.sessionID, "relay: cannot read the parent session; nothing was offered.")
           await disposeWorkspace(state)
@@ -1220,6 +1202,10 @@ export function createDefinition(dependencies = {}) {
             else await notify(ctx, state.sessionID, errorLine(error))
             return
           }
+          if (command && !matchesCommand(command, selected, chronological(messages))) {
+            await notify(ctx, state.sessionID, "relay: the plan changed since /relay-run; nothing was run.")
+            return
+          }
           if (!selected) {
             const ordered = chronological(messages)
             const start = ordered.findIndex(m => m.id === state.planEntry.messageID)
@@ -1287,6 +1273,23 @@ export function createDefinition(dependencies = {}) {
               return
             }
           }
+          const pending = {
+            checks,
+            entryID: selected.entryID,
+            messageID: selected.messageID,
+            text: selected.text,
+            task: selected.task,
+            plan: selected.plan,
+            planHash: selected.planHash,
+            baseline: state.baseline,
+            directory: state.directory,
+            rules: boundRules.text,
+          }
+          if (command) {
+            state.pending = { ...pending, command }
+            return
+          }
+
           let form
           try {
             form = await ctx.session.form.create({
@@ -1330,19 +1333,7 @@ export function createDefinition(dependencies = {}) {
             return
           }
 
-          state.pending = {
-            formID: form.id,
-            checks,
-            entryID: selected.entryID,
-            messageID: selected.messageID,
-            text: selected.text,
-            task: selected.task,
-            plan: selected.plan,
-            planHash: selected.planHash,
-            baseline: state.baseline,
-            directory: state.directory,
-            rules: boundRules.text,
-          }
+          state.pending = { ...pending, formID: form.id }
         } finally {
           if (!state.pending) {
             await unlock(state)
@@ -1457,6 +1448,10 @@ export function createDefinition(dependencies = {}) {
             await notify(ctx, state.sessionID, "relay: refusing to start — cannot read the parent session.")
             return
           }
+          if (pending.command && (!isParentAt(ctx, info, state.directory, "build") || isBusy(info))) {
+            await notify(ctx, state.sessionID, "relay: the parent changed or is busy; nothing was run.")
+            return
+          }
           if (info.revert) {
             await notify(
               ctx,
@@ -1549,6 +1544,7 @@ export function createDefinition(dependencies = {}) {
           }
           if (
             !selected ||
+            (pending.command && !matchesCommand(pending.command, selected, chronological(messages))) ||
             selected.entryID !== pending.entryID ||
             selected.messageID !== pending.messageID ||
             selected.planHash !== pending.planHash ||
@@ -1557,7 +1553,7 @@ export function createDefinition(dependencies = {}) {
             await notify(
               ctx,
               state.sessionID,
-              "relay: the plan changed after the approval form opened; nothing was run. Ask Plan for the final plan and switch away again.",
+              "relay: the plan changed after approval; nothing was run. Ask Plan for a fresh plan.",
             )
             return
           }
@@ -1598,10 +1594,12 @@ export function createDefinition(dependencies = {}) {
             return
           }
 
+          if (disposed) return
+          if (pending.command) commands.get(state.sessionID).resolve({})
           await notify(
             ctx,
             state.sessionID,
-            `relay: run started — ${pending.plan.steps.length} step(s), baseline tree ${pending.baseline.slice(0, 12)}`,
+            `relay: run started — plan ${pending.planHash.slice(0, 12)}, ${pending.plan.steps.length} step(s), baseline tree ${pending.baseline.slice(0, 12)}`,
           )
           const runConfig = { ...config, checks: pending.checks }
           const result = await runWorkspaceRelay({
@@ -1697,6 +1695,13 @@ export function createDefinition(dependencies = {}) {
           return
         }
         if (previous === PLAN_AGENT || state.inPlan) {
+          if (config?.approval === "command") {
+            state.inPlan = false
+            state.planEntry = null
+            await checkpoint.forget(sessionID)
+            await disposeWorkspace(state)
+            return
+          }
           if (!state.inPlan && !state.planEntry) {
             await restorePlan(state, event, info).catch(error => log("cannot restore Plan checkpoint", error))
           } else await checkpoint.forget(sessionID)
@@ -1730,7 +1735,7 @@ export function createDefinition(dependencies = {}) {
       const handleFormReply = async (event) => {
         const data = event?.data ?? {}
         const state = sessions.get(data.sessionID)
-        if (!state?.pending || state.pending.formID !== data.id) return
+        if (!state?.pending?.formID || state.pending.formID !== data.id) return
         const pending = state.pending
         const decision = data.answer?.decision
         if (pending.kind === "replan") {
@@ -1753,7 +1758,7 @@ export function createDefinition(dependencies = {}) {
       const handleFormCancelled = async (event) => {
         const data = event?.data ?? {}
         const state = sessions.get(data.sessionID)
-        if (!state?.pending || state.pending.formID !== data.id) return
+        if (!state?.pending?.formID || state.pending.formID !== data.id) return
         state.pending = null
         await unlock(state)
         state.planEntry = null
@@ -1950,6 +1955,47 @@ export function createDefinition(dependencies = {}) {
       const enqueue = (task) => {
         chain = chain.then(task).catch((error) => log("event handling failed", error))
         return chain
+      }
+
+      const idlePlan = info => isParentAt(ctx, info, ctx.location.directory, PLAN_AGENT) && !isBusy(info)
+
+      // Only a reload needs the durable switch event to prove adjacency.
+      // The command itself never lives on an event or in persistent storage.
+      let recoverySwitch
+      const runCommand = async command => {
+        const { sessionID } = command
+        const state = stateFor(sessionID, ctx.location.directory)
+        const messages = chronological(await ctx.session.context({ sessionID }))
+        const current = runRequest(sessionID, messages)
+        if (current.messageID !== command.messageID || current.planHash !== command.planHash ||
+            current.textHash !== command.textHash || contextTransition(messages)) {
+          throw new Error("The Plan transcript changed. Ask Plan for a fresh plan.")
+        }
+        if (state.workspace) await state.workspace.verifySource()
+        if (disposed || state.pending || state.running || state.locked || state.moved ||
+            !idlePlan(await ctx.session.get({ sessionID }))) throw new Error("Relay needs an idle Plan session.")
+
+        const recovery = !state.inPlan && !state.planEntry
+        if (recovery) recoverySwitch = { sessionID, ...Promise.withResolvers() }
+        let event
+        try {
+          await ctx.session.switchAgent({ sessionID, agent: "build" })
+          if (recovery) event = await Promise.race([recoverySwitch.promise, sleep(idleConfirmMs)])
+        } finally {
+          recoverySwitch = undefined
+        }
+        const info = await ctx.session.get({ sessionID })
+        if (disposed || !isParentAt(ctx, info, state.directory, "build") || isBusy(info)) {
+          throw new Error("Could not verify an idle Build session. Nothing was run.")
+        }
+        state.currentAgent = "build"
+        state.inPlan = false
+        if (event?.data.agent === "build") {
+          await restorePlan(state, event, info).catch(error => log("cannot restore Plan checkpoint", error))
+        } else await checkpoint.forget(sessionID)
+        if (!state.planEntry) return await offerReplan(state, "Relay could not verify the saved Plan snapshot.")
+        await offerApproval(state, command)
+        if (state.pending?.command === command) await executePending(state, state.pending)
       }
 
       // OpenCode 2.5.1 writes no switch message when a session starts in Plan.
@@ -2157,6 +2203,11 @@ export function createDefinition(dependencies = {}) {
           try {
             for await (const event of subscription) {
               if (abort.signal.aborted) break
+              // The serialized command is waiting for this evidence. Its normal
+              // event handler will run later and cannot authorize a dispatch.
+              if (recoverySwitch && event.type === "session.agent.selected" && event.data.sessionID === recoverySwitch.sessionID) {
+                recoverySwitch.resolve(event)
+              }
               enqueue(() => handleEvent(event))
             }
           } catch (error) {
@@ -2165,9 +2216,35 @@ export function createDefinition(dependencies = {}) {
         })()
       }
 
+      const rpc = await ctx.rpc?.register(relayRpc, {
+        async run(command) {
+          const { sessionID } = command
+          if (configError) return { error: errorLine(configError) }
+          if (config.approval !== "command") return { error: "Switch to Build and confirm the Relay form." }
+          // Reject busy callers now, not after a queued Plan turn finishes.
+          const info = await ctx.session.get({ sessionID })
+          if (disposed || !idlePlan(info) || commands.has(sessionID)) return { error: "Relay needs an idle Plan session." }
+          const reply = Promise.withResolvers()
+          commands.set(sessionID, reply)
+          enqueue(async () => {
+            try {
+              await runCommand(command)
+            } catch (error) {
+              await notify(ctx, sessionID, errorLine(error))
+            } finally {
+              commands.delete(sessionID)
+              reply.resolve({ error: reply.reason ?? "Could not verify this plan. Ask Plan for a fresh proposal." })
+            }
+          })
+          return reply.promise
+        },
+      })
+
       return async () => {
         disposed = true
         abort.abort()
+        recoverySwitch?.resolve()
+        await rpc?.dispose()
         await chain.catch(() => {})
         await unregisterAgents()
         if (hookRegistration) {

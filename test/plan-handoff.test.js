@@ -25,6 +25,7 @@ import { rulesDigest } from "../src/adapter/opencode-rules.js"
 import { worktreeTree } from "../src/core/git.js"
 import { parseNativePlan, planHash } from "../src/core/plan.js"
 import { RelayError } from "../src/errors.js"
+import { runRequest } from "../src/run-command.js"
 
 const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }
 const git = (root, ...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", env: gitEnv }).trim()
@@ -42,6 +43,7 @@ async function makeRepo(t) {
 }
 
 const options = {
+  approval: "form",
   roles: {
     orchestrator: { provider: "sol", model: "sol-1" },
     worker: { provider: "flash", model: "flash-2" },
@@ -179,7 +181,15 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     ["build", { permissions: [{ action: "read", resource: "private", effect: "deny" }] }],
     ["plan", {}],
   ])
+  let rpc
   const ctx = {
+    rpc: {
+      register: async (definition, handlers) => {
+        assert.equal(definition.id, "review-relay")
+        rpc = handlers
+        return { dispose() { rpc = null } }
+      },
+    },
     storage,
     agent: {
       list: async () => ({ data: [...profiles.keys()].map(id => ({ id })) }),
@@ -211,6 +221,12 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
           },
         }),
     session: {
+      switchAgent: async ({ sessionID, agent }) => {
+        assert.equal(sessionID, "parent")
+        const previous = info.agent
+        info.agent = agent
+        select(agent, previous)
+      },
       hook: async (name, callback) => {
         assert.equal(name, "context")
         hooks.push(callback)
@@ -418,6 +434,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     disposals,
     info,
     transcript,
+    run: (request = runRequest("parent", transcript)) => rpc.run(request),
     get workspaces() {
       return workspaces
     },
@@ -547,6 +564,93 @@ async function initialPlan(t, overrides = {}) {
   h.transcript.push(planAssistant("answer", planText))
   return h
 }
+
+const commandOptions = { roles: options.roles, checks: options.checks }
+
+test("/relay-run binds the visible revision, gates once and hands the staged result to Build", async t => {
+  const h = await initialPlan(t, { options: commandOptions, result: { ...relayResult(), applyReceipt: { changed: true } } })
+  h.transcript.push({ id: "revision", type: "user", text: "Уточни план" })
+  await h.planRequest()
+  h.transcript.push(planAssistant("last", planText.replace("Do it", "Revised")))
+  const request = runRequest("parent", h.transcript)
+  const replies = await Promise.all([h.run(request), h.run(request)])
+  assert.equal(replies.filter(r => r.error).length, 1)
+  await waitFor(() => h.synthetics.some(s => s.resume), "Build handoff")
+  assert.match((await h.run(request)).error, /idle Plan/)
+  assert.equal(h.info.agent, "build")
+  assert.equal(h.runs.length, 1)
+  assert.equal(h.runs[0].plan.task, "Уточни план")
+  assert.equal(h.runs[0].plan.steps[0].title, "Revised")
+  assert.equal(planHash(h.runs[0].plan), request.planHash)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.deepEqual(h.forms, [])
+})
+
+test("Plan text, a form reply and a normal Build switch do not authorize or interrupt anything", async t => {
+  const h = await initialPlan(t, { options: commandOptions })
+  h.transcript.at(-1).content[0].text = "/relay-run\n" + planText
+  h.reply("form_1", "run")
+  h.info.time.busy = 100
+  assert.match((await h.run()).error, /idle Plan/)
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.disposals.length === 1, "ordinary exit")
+  assert.deepEqual([h.runs, h.forms, h.updates, h.interrupts, h.synthetics], [[], [], [], [], []])
+})
+
+test("manual idle exit discards the Plan snapshot without opening a form", async t => {
+  const h = await initialPlan(t, { options: commandOptions })
+  const request = runRequest("parent", h.transcript)
+  await h.ctx.session.switchAgent({ sessionID: "parent", agent: "build" })
+  await waitFor(() => h.disposals.length === 1, "idle Plan exit")
+  assert.match((await h.run(request)).error, /idle Plan/)
+  assert.deepEqual([h.forms, h.runs, h.updates, h.synthetics], [[], [], [], []])
+})
+
+test("/relay-run never approves a stale view or an edited checkout", async t => {
+  const h = await initialPlan(t, { options: commandOptions })
+  const request = runRequest("parent", h.transcript)
+  h.transcript.at(-1).content[0].text = planText.replace("Here is", "Changed")
+  assert.match((await h.run(request)).error, /transcript changed/)
+  assert.match((await h.run({ ...runRequest("parent", h.transcript), planHash: "0".repeat(64) })).error, /transcript changed/)
+  await writeFile(path.join(h.root, "app.txt"), "outside edit\n")
+  assert.match((await h.run()).error, /source_changed/)
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual([h.runs, h.forms, h.updates], [[], [], []])
+  h.transcript.push({ id: "next", type: "user", text: "wait" })
+  assert.throws(() => runRequest("parent", h.transcript), /final relay-plan/)
+})
+
+test("/relay-run rechecks the proposal after switching even without a switch event", async t => {
+  const h = await initialPlan(t, { options: commandOptions })
+  h.ctx.session.switchAgent = async () => {
+    h.recordSwitch("build", PLAN_AGENT)
+    h.info.agent = "build"
+    h.transcript[1].content[0].text = planText.replace("Do it", "Other plan")
+  }
+  assert.match((await h.run()).error, /plan changed/)
+  assert.equal(h.updates.length, 2)
+  assert.match(h.synthetics.at(-1).text, /plan changed/)
+  assert.deepEqual([h.runs, h.forms, h.info.permissions], [[], [], []])
+})
+
+test("form mode cannot be bypassed with a run command", async t => {
+  const h = await initialPlan(t)
+  assert.match((await h.run()).error, /form/)
+  assert.deepEqual([h.runs, h.updates], [[], []])
+})
+
+test("/relay-run refuses a newer user turn even when the approved block survives", async t => {
+  const h = await initialPlan(t, { options: commandOptions })
+  const update = h.ctx.session.update
+  h.ctx.session.update = async input => {
+    await update(input)
+    if (input.permissions === DENY_ALL_PERMISSIONS) {
+      h.transcript.push({ id: "stop", type: "user", text: "Wait", time: { created: 1300 } })
+    }
+  }
+  assert.match((await h.run()).error, /plan changed/)
+  assert.deepEqual([h.runs, h.forms, h.info.permissions], [[], [], []])
+})
 
 test("direct Plan start binds the first prompt before the response and runs only on confirmation", async (t) => {
   const h = await initialPlan(t)

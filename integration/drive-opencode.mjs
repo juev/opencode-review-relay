@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { relayRpc, runRequest } from '../src/run-command.js';
 const { OpenCode } = await import(pathToFileURL(process.env.OPENCODE_RUNTIME + '/node_modules/@opencode/client/dist/promise/index.js'));
 const [baseUrl, directory, task, mode] = process.argv.slice(2);
 const client = OpenCode.make({ baseUrl, headers: { authorization: 'Basic '+Buffer.from('opencode:'+process.env.OPENCODE_PASSWORD).toString('base64') } });
@@ -94,12 +95,28 @@ if (mode === 'dirty') {
     await client.experimental.session.wait({ sessionID }, call);
     await until(async () => (await messages()).some(m => m.type === 'compaction' && m.status === 'completed'), 'compaction');
   }
-  if (mode === 'reload' || mode === 'replan') {
+  if (['reload', 'replan', 'command-reload'].includes(mode)) {
     await client.location.reload({ location: { directory } }, call);
     await until(async () => (await pluginActive())?.state?.status === 'active', 'Relay reload');
     // A rename between checkpoint and exit breaks durable event adjacency.
     if (mode === 'replan') await client.session.update({ sessionID, title: 'After reload' }, call);
   }
+  if (mode.startsWith('command')) {
+    const request = runRequest(sessionID, (await messages()).reverse());
+    const relay = client.rpc(relayRpc);
+    const result = await relay.run(request, { ...call, location: { directory } });
+    if (result.error) throw new Error(result.error);
+    await until(async () => /PARENT_RESUMED|relay: (failed|stopped)/.test(JSON.stringify(await messages()) + await statuses()), 'command handoff');
+    if ((await info()).agent !== 'build' || (await client.session.form.list({ sessionID }, call)).length) {
+      throw new Error('Expected a direct handoff to Build without a form');
+    }
+    if (!(await relay.run(request, { ...call, location: { directory } })).error) throw new Error('Accepted duplicate approval');
+  } else await confirmForm();
+}
+await expectRestored();
+await output();
+
+async function confirmForm() {
   await switchTo('build');
   if (mode === 'replan' || mode === 'compact') {
     const form = await until(async () => (await client.session.form.list({ sessionID }, call))
@@ -140,5 +157,3 @@ if (mode === 'dirty') {
   }
   if (cancel && fixture() !== 'original\n') throw new Error('cancel changed the fixture');
 }
-await expectRestored();
-await output();
