@@ -38,11 +38,26 @@ export function proposalText(message) {
 }
 
 const digest = text => createHash("sha256").update(text).digest("hex")
+const latestAnswer = messages => messages.findLast(m => m.type === "assistant" || m.type === "user" || m.type === "agent-switched")
+
+export function planStatus(info, status, messages) {
+  if (info?.agent !== "plan" || info.parentID || info.fork || info.revert || info.metadata?.relay?.parentSessionID) return
+  const answer = latestAnswer(messages)
+  if (answer?.error || !proposalText(answer)) return
+  if (status === "running") return "Формирую план Relay…"
+  if (status !== "idle") return
+  try {
+    runRequest(info.id, messages)
+    return "План готов · /relay-run"
+  } catch {
+    // Incomplete, malformed or only partially loaded proposals cannot be approved.
+  }
+}
 
 // Pin what the user saw, before any network round trip. Never fetch a newer
 // answer to fill in a missing part of the terminal's transcript.
 export function runRequest(sessionID, messages) {
-  const answer = messages.findLast(m => m.type === "assistant" || m.type === "user" || m.type === "agent-switched")
+  const answer = latestAnswer(messages)
   const text = proposalText(answer)
   if (!text || !answer.id || answer.finish !== "stop" || answer.error || !Number.isFinite(answer.time?.completed)) {
     throw new Error("Ask Plan for a final relay-plan and wait for the answer to finish.")

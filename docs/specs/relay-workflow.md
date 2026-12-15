@@ -5,17 +5,16 @@ requirements and code. A separate reviewer checks the combined result.
 
 ## Plan and roles
 
-When a session starts in Plan, Relay binds the first user message and takes
-the Git snapshot before the first model response. An explicit switch to Plan
-starts a new snapshot and supersedes any earlier plan. Relay never treats the
-checkout at exit as evidence of its state at entry.
-Both paths require a verified session creation, an unchanged source and
-explicit approval.
+An explicit switch to Plan takes a Git snapshot and supersedes any earlier plan. If Relay missed the switch or the session started in Plan, it takes the snapshot at a new user prompt before the model answers. Relay never uses the checkout at approval to infer its state at entry.
+
+If Relay missed session creation, it checks that the current local request and the parent session share the plugin’s directory and workspace. It binds the session ID and creation time only when the request matches the latest unanswered user prompt. Earlier conversation is allowed. A tool continuation, a replayed answer or an observed directory mismatch cannot establish that binding.
+
+The terminal shows progress while the model writes the hidden `relay-plan` block. It suggests `/relay-run` only when Plan is idle and the latest answer is complete and parses as a proposal. The server still checks the configured step limit and the checkout.
 
 `/relay-run` in an idle Plan session approves the final answer.
 The terminal sends the session ID, answer ID, plan hash and answer text hash
 to the server. An unfinished answer or a newer user turn prevents approval.
-The server checks the transcript, snapshot, instructions, original directory and configured checks before switching to Build. On refusal, the command returns the reason to the terminal and leaves Plan and its permissions intact.
+The server checks the transcript, snapshot, instructions, bound directory and configured checks before switching to Build. On refusal, the command returns the reason to the terminal and leaves Plan and its permissions intact.
 
 After switching, Relay gates the idle parent and rechecks the plan, rules and source before dispatch. Concurrent requests for the same session cannot start a second run.
 
@@ -26,7 +25,7 @@ OpenCode RPC, so clients and plugins with server access are trusted callers.
 ### Recovery before approval
 
 Relay writes a versioned entry to plugin storage. Only a successful Plan turn
-with verified session creation and captured instructions can complete it.
+with a verified session binding and captured instructions can complete it.
 The record binds the session, directory, Git identity, tree, Plan entry,
 message and rule sources. It stores paths, identifiers and hashes rather than
 the conversation, file contents or permissions. Records above 64 KiB or
@@ -44,7 +43,7 @@ A project rule update or a newly discovered instruction file invalidates the pla
 
 If a check fails after the switch, Relay restores the previous permissions and returns the same idle Build session to Plan. It leaves a busy or moved session alone. If OpenCode rejects permission restoration, Relay reports the failure and retries when the user re-enters Plan.
 
-Missing checkpoints, intervening events and compaction can require a fresh Plan session. Relay never opens a form, starts another Plan session or forwards the task on refusal.
+A missing checkpoint or an intervening event can require a new proposal in the same session. A move or compaction still requires a new session. Relay never opens a form, starts another Plan session or forwards the task on refusal.
 
 ### Roles
 

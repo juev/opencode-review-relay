@@ -524,7 +524,8 @@ test("the Plan-only hook appends the shared contract and leaves other agents alo
   await h.hooks[0](planInput)
   assert.equal(planInput.system.length, 1)
   assert.match(planInput.system[0].text, /```relay-plan/)
-  assert.match(planInput.system[0].text, /\/relay-run in Plan/)
+  assert.doesNotMatch(planInput.system[0].text, /tell the user to enter \/relay-run/)
+  assert.match(planInput.system[0].text, /terminal.*\/relay-run.*idle/i)
   assert.match(planInput.system[0].text, /dependsOn/)
   await h.hooks[0](planInput)
   assert.equal(planInput.system.length, 1, "the contract must not be duplicated")
@@ -709,17 +710,89 @@ async function workerRules(h) {
   return rules
 }
 
+test("the first Plan request waits for the switch snapshot before the model can answer", async t => {
+  const saved = new Map()
+  const h = await harness(t, { storage: {
+    remove: async key => saved.delete(key),
+    set: async (key, value) => saved.set(key, value),
+  } })
+  t.after(h.cleanup)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "creation processed")
+  const gate = Promise.withResolvers()
+  const context = h.ctx.session.context
+  let reading = false
+  h.ctx.session.context = async input => {
+    reading = true
+    await gate.promise
+    return context(input)
+  }
+  h.select(PLAN_AGENT, "build")
+  await waitFor(() => reading, "switch waiting on transcript")
+  const request = h.planRequest()
+  setImmediate(gate.resolve)
+  await request
+  assert.equal(saved.size, 1)
+  await accepted(h)
+})
+
 test("a missing checkpoint after reload refuses in Plan without switching or creating a session", async t => {
   const h = await initialPlan(t)
   await h.reload()
   const before = structuredClone(h.transcript)
-  await refused(h, /No verified Plan snapshot.*fresh Plan session/)
+  await refused(h, /No verified Plan snapshot.*same session/)
   assert.deepEqual(h.transcript, before)
+  h.transcript.push({ id: "revision", type: "user", text: "Уточни план" })
+  await h.planRequest()
+  h.transcript.push(planAssistant("last", planText.replace("Do it", "Revised")))
+  await accepted(h)
+  assert.equal(h.runs[0].plan.task, "Уточни план")
+  assert.equal(h.runs[0].plan.steps[0].title, "Revised")
 })
 
-test("direct Plan start still requires live creation proof", async t => {
+test("direct Plan start can bind a live user prompt when the plugin missed creation", async t => {
   const h = await initialPlan(t, { creationEvent: false })
-  await refused(h, /no live session creation event/)
+  await accepted(h)
+})
+
+async function existingPlan(t, options = {}) {
+  const h = await harness(t, {
+    creationEvent: false,
+    messages: [
+      { id: "old", type: "user", text: "Earlier question" },
+      planAssistant("prev", planText),
+    ],
+    ...options,
+  })
+  t.after(h.cleanup)
+  h.select(PLAN_AGENT, "build")
+  await waitFor(() => h.workspaces === 1, "snapshot on switch")
+  h.transcript.push({ id: "revision", type: "user", text: "Revise" })
+  await h.planRequest()
+  h.transcript.push(planAssistant("last", planText))
+  return h
+}
+
+test("a live Plan switch in an existing session binds the new request and its instructions", async t => {
+  const h = await existingPlan(t)
+  assert.ok((await workerRules(h)).endsWith(h.defaultRules))
+  assert.equal(h.runs[0].plan.task, "Revise")
+  assert.equal(h.workspaces, 1)
+})
+
+test("a reattached session cannot refresh its snapshot around an edit during the gate", async t => {
+  const h = await existingPlan(t)
+  duringGate(h, () => writeFile(path.join(h.root, "outside.txt"), "not approved"))
+  assert.match((await h.run()).error, /source_changed/)
+  assert.equal(h.info.agent, PLAN_AGENT)
+  assert.deepEqual(h.updates, [DENY_ALL_PERMISSIONS, []])
+  assert.deepEqual(h.runs, [])
+})
+
+test("a different session creation time breaks a live reattachment", async t => {
+  const h = await existingPlan(t)
+  h.info.time.created++
+  await refused(h, /session changed/)
 })
 
 test("a superseded direct Plan entry cannot be run even before its switch event arrives", async t => {
@@ -768,8 +841,24 @@ async function savedPlan(t, { initial = false, finish = true } = {}) {
     h.recordSwitch(agent, previous)
     event("session.agent.selected", h.seq ?? 12, { agent, previous })
   }
-  return Object.assign(h, { file, records })
+  return Object.assign(h, { file, records, system, event })
 }
+
+test("a revised plan can survive a second reload without restoring the previous approval", async t => {
+  const h = await savedPlan(t)
+  const old = runRequest("parent", h.transcript)
+  h.transcript.push({ id: "revision", type: "user", text: "Revise" })
+  await h.planRequest({ system: h.system })
+  h.transcript.push(planAssistant("last", planText.replace("Do it", "Revised")))
+  h.event("session.execution.succeeded", 21)
+  await waitFor(() => [...h.records.values()].some(r => JSON.parse(r.raw).seq === 21), "revised checkpoint")
+  await h.reload()
+  h.seq = 22
+  assert.match((await h.run(old)).error, /transcript changed/)
+  await accepted(h)
+  assert.equal(h.runs[0].plan.task, "Revise")
+  assert.equal(h.runs[0].plan.steps[0].title, "Revised")
+})
 
 for (const initial of [false, true]) {
   test(`reload preserves the exact ${initial ? "initial" : "switched"} plan and requires a fresh approval`, async t => {
@@ -1892,24 +1981,12 @@ test("a session created after the plugin subscribed still runs a stable plan", a
   await accepted(h)
 })
 
-test("an existing fresh-looking session with no creation event is refused after reload", async (t) => {
-  // This is the reload shape: the transcript looks like a first turn, but the
-  // plugin never saw the session being created, so it has no original-directory
-  // anchor. Visible assistant/tool messages must not bootstrap trust.
+test("a request replayed after the stored answer cannot bind that answer", async (t) => {
   const h = await harness(t, { creationEvent: false })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  await h.run()
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
-    "unobserved-creation refusal",
-  )
-  assert.ok(
-    h.synthetics.some(({ text }) => /predates this plugin instance/.test(text)),
-    "the receipt names the creation anchor as the missing evidence",
-  )
-  assert.equal(h.forms.length, 0, "no form is offered without a creation anchor")
-  assert.equal(h.runs.length, 0)
+  await refused(h, /did not observe a new Plan prompt.*same session/)
+  await waitFor(() => h.synthetics.some(({ text }) => /same session/.test(text)), "in-place recovery advice")
 })
 
 test("a first request that races the creation event is promoted only by the verified event", async (t) => {
@@ -1933,16 +2010,8 @@ test("a first request that races the creation event is promoted only by the veri
 })
 
 test("a creation event observed in another Location cannot anchor this session", async (t) => {
-  const h = await harness(t, { creationDirectory: `${os.tmpdir()}-elsewhere` })
-  t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  await h.run()
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
-    "foreign-creation refusal",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  const h = await existingPlan(t, { creationEvent: true, creationDirectory: `${os.tmpdir()}-elsewhere` })
+  await refused(h, /creation event does not match this location/)
 })
 
 test("a forked or imported creation event is refused even when the transcript looks fresh", async (t) => {
@@ -1958,10 +2027,7 @@ test("a forked or imported creation event is refused even when the transcript lo
   assert.equal(h.runs.length, 0)
 })
 
-test("a creation event cannot re-anchor a session already invalidated by history", async (t) => {
-  // The plugin observes the session only after it had a completed turn, so the
-  // provenance is permanently invalid. A later creation event must not restore
-  // trust, including the move/revert case where message evidence disappeared.
+test("a late creation event cannot authorize an already answered Plan prompt with history", async (t) => {
   const h = await harness(t, {
     creationEvent: false,
     messages: [
@@ -1985,12 +2051,13 @@ test("a creation event cannot re-anchor a session already invalidated by history
   h.channel.push({
     id: "late-created",
     type: "session.created",
+    created: 900,
     location: { directory: h.root },
     data: { sessionID: "parent", location: { directory: h.root }, projectID: "project", slug: "s", version: "2.5.1" },
   })
   await h.run()
   await waitFor(
-    () => h.synthetics.some(({ text }) => /already had conversation history/.test(text)),
+    () => h.synthetics.some(({ text }) => /did not observe a new Plan prompt/.test(text)),
     "history refusal survives a late creation event",
   )
   assert.equal(h.forms.length, 0)
@@ -1998,10 +2065,6 @@ test("a creation event cannot re-anchor a session already invalidated by history
 })
 
 test("an invalidated session evicted from the bounded cache cannot be re-anchored by a later request", async (t) => {
-  // The proof, the held request and the invalidation share one bounded record.
-  // Evicting it must lose the invalidation *and* the ability to re-anchor: a
-  // later fresh-looking request is only held, never trusted, because a request
-  // never mints proof.
   const history = [
     { id: "p0", type: "agent-switched", agent: "build", time: { created: 900 } },
     { id: "u0", type: "user", text: "Earlier question", time: { created: 901 } },
@@ -2019,9 +2082,7 @@ test("an invalidated session evicted from the bounded cache cannot be re-anchore
   ]
   const h = await harness(t, { creationEvent: false, messages: history, cacheLimit: 2 })
   t.after(h.cleanup)
-  await h.enterPlanWithRules()
-  // The first observed request is not fresh, so it is invalidated immediately
-  // and the record is the oldest entry in the cache.
+  await h.enterPlanWithRules({ cwd: path.join(h.root, "elsewhere") })
   assert.equal(h.forms.length, 0)
 
   // Two freshly created sessions push the invalidated record out of the
@@ -2035,19 +2096,15 @@ test("an invalidated session evicted from the bounded cache cannot be re-anchore
       data: { sessionID, projectID: "project", location: { directory: h.root }, slug: sessionID, version: "2.5.1" },
     })
   }
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "creation events processed")
 
-  // A revert erases the earlier turn, leaving the plan entry and a first-turn
-  // shape. With the record gone this request is held again, not re-anchored.
+  // Even a new prompt after a revert cannot undo the observed cwd mismatch.
   h.transcript.splice(0, 3)
+  h.transcript.pop()
   await h.planRequest()
-  await h.run()
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /no live session creation event was observed/.test(text)),
-    "evicted record stays unproven",
-  )
-  assert.equal(h.forms.length, 0)
-  assert.equal(h.runs.length, 0)
+  h.transcript.push(planAssistant("revised", planText))
+  await refused(h, /request working directory does not match/)
 })
 
 test("a session.forked event invalidates the handoff", async (t) => {
@@ -2062,7 +2119,7 @@ test("a session.forked event invalidates the handoff", async (t) => {
   assert.equal(h.runs.length, 0)
 })
 
-test("a session already holding a completed turn is refused as unprovable", async (t) => {
+test("history alone never authorizes an old answer, but a new Plan prompt can run", async (t) => {
   const h = await harness(t, {
     messages: [
       { id: "p0", type: "agent-switched", agent: "build", time: { created: 900 } },
@@ -2082,17 +2139,12 @@ test("a session already holding a completed turn is refused as unprovable", asyn
   })
   t.after(h.cleanup)
   await h.enterPlanWithRules()
-  await refused(h, /already had conversation history/)
-  await waitFor(
-    () => h.synthetics.some(({ text }) => /working directory cannot be proven/.test(text)),
-    "unproven-history refusal",
-  )
-  assert.ok(
-    h.synthetics.some(({ text }) => /already had conversation history/.test(text)),
-    "the receipt names the reason",
-  )
-  assert.equal(h.forms.length, 0, "no form is offered for an unprovable session")
-  assert.equal(h.runs.length, 0)
+  await refused(h, /did not observe a new Plan prompt/)
+  h.transcript.push({ id: "u2", type: "user", text: "Refresh" })
+  await h.planRequest()
+  h.transcript.push(planAssistant("a2", planText))
+  await accepted(h)
+  assert.equal(h.runs[0].plan.task, "Refresh")
 })
 
 test("a request whose cwd is not the session location is refused", async (t) => {

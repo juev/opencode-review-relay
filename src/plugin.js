@@ -150,7 +150,7 @@ function taskBefore(messages, index, entryIndex) {
  * invalidates the handoff instead of falling back to an older plan.
  *
  * @param {any[]} messages
- * @param {{ maxSteps?: number, entry?: { messageID?: string | null, initial?: boolean } | null, requireExit?: boolean }} [options]
+ * @param {{ maxSteps?: number, entry?: { messageID?: string | null, initial?: boolean, prompt?: boolean } | null, requireExit?: boolean }} [options]
  * @returns {{ messageID: string, entryID: string, text: string, task: string, plan: any, planHash: string } | null}
  */
 export function selectNativePlan(messages, options = {}) {
@@ -162,6 +162,7 @@ export function selectNativePlan(messages, options = {}) {
   const explicitEntry = Object.prototype.hasOwnProperty.call(options, "entry")
   const entryID = options.entry?.messageID
   const initial = options.entry?.initial === true
+  const prompt = options.entry?.prompt === true
   if (entryID) {
     entryIndex = ordered.findIndex((message) => message?.id === entryID)
     if (entryIndex < 0) {
@@ -173,6 +174,10 @@ export function selectNativePlan(messages, options = {}) {
     if (initial) {
       if (entryIndex !== 0 || ordered[0].type !== "user" || planEntryOf(ordered)) {
         throw new RelayError("stale_plan_entry", "the initial Plan prompt was replaced or superseded")
+      }
+    } else if (prompt) {
+      if (ordered[entryIndex].type !== "user" || planEntryOf(ordered.slice(entryIndex + 1))) {
+        throw new RelayError("stale_plan_entry", "the new Plan prompt was replaced or superseded")
       }
     } else if (planEntryOf(ordered)?.id !== entryID) {
       throw new RelayError("stale_plan_entry", "the bound Plan entry is not a native switch to Plan")
@@ -209,8 +214,7 @@ export function selectNativePlan(messages, options = {}) {
     if (message.error || message.finish !== "stop" || text.length > ASSISTANT_TEXT_LIMIT) return null
     if (message.time !== undefined && !Number.isFinite(message.time?.completed)) return null
     if (exitAt !== undefined && message.time.completed >= exitAt) return null
-    // At direct startup the entry is itself the first eligible task.
-    const task = taskBefore(ordered, index, initial ? entryIndex - 1 : entryIndex)
+    const task = taskBefore(ordered, index, initial || prompt ? entryIndex - 1 : entryIndex)
     if (!task) {
       throw new RelayError(
         "invalid_plan",
@@ -320,7 +324,7 @@ export function resolveCapturedRules(captures, messages, messageID, entryID) {
  * `setCwd` silently changes the effective directory, and a move can be followed
  * by a committed revert that removes its message. So the absence of a marker is
  * never treated as proof that nothing moved: directory provenance is frozen
- * from the session's first conversation request and every later request is
+ * from the first request or a new Plan prompt after reload. Every later request is
  * checked against it (see `noteProvenance`). A marker that is present still
  * refuses, because the read targets before a move would otherwise be audited
  * against the wrong cwd.
@@ -513,20 +517,21 @@ export function creationProof(event, info, messages) {
 }
 
 /**
- * Refuse a handoff whose working-directory provenance could not be frozen from
- * a fresh session. `action` is `offer` during preflight or `run` at
- * confirmation time.
+ * A missing binding can be retried in place. A known mismatch cannot.
  * @param {{ cwd?: string, directory?: string, invalid?: string } | undefined} provenance
  * @param {"offer" | "run"} action
  * @returns {string}
  */
 export function provenanceRefusal(provenance, action) {
   const head = action === "run" ? "relay: refusing to start" : "relay: refusing to offer the plan"
+  if (!provenance?.invalid && !provenance?.cwd) {
+    return `${head} — Relay did not observe a new Plan prompt before this answer. Ask Plan to refresh the proposal in this same session.`
+  }
   const detail = provenance?.invalid ? ` (${provenance.invalid})` : ""
   const frozen = provenance?.cwd ? ` The approved directory was ${provenance.cwd}.` : ""
   return [
-    `${head} — this session's working directory cannot be proven to be the directory it started in${detail}.${frozen}`,
-    "Start a new session directly in the intended directory, switch to Plan before the first prompt, and ask for a fresh plan. Do not move or cd an existing session.",
+    `${head} — Relay cannot verify this session's Plan directory${detail}.${frozen}`,
+    "Start a new session directly in the intended directory and ask for a fresh plan.",
   ].join("\n")
 }
 
@@ -597,16 +602,9 @@ export function createDefinition(dependencies = {}) {
       // Captures carry their Plan entry id, so an older entry's rules never apply.
       /** @type {Map<string, Array<{ messageID?: string, entryID?: string, text: string }>>} */
       const planRules = new Map()
-      // One record per session. The live creation proof (`created`), the held
-      // first request (`pending`) and the frozen working directory (`cwd`) are
-      // one lifetime on purpose. When they lived in separate capped maps an
-      // evicted invalidation could be rebuilt from a surviving anchor and a
-      // later fresh-looking request; an import or a move would be forgotten.
-      // Eviction now fails closed: the session has no proof and no request can
-      // mint one, because a request must wait for a live `session.created`.
-      // A record with `invalid` never carries a cwd or creation proof, so a
-      // later event or request cannot revive it.
-      /** @type {Map<string, { directory?: string, created?: number, pending?: string, cwd?: string, invalid?: string }>} */
+      // Missing evidence can be replaced at a new Plan prompt. Contradictory
+      // evidence (move, fork, import or cwd mismatch) cannot.
+      /** @type {Map<string, { directory?: string, created?: number, pending?: string, history?: boolean, rebound?: boolean, cwd?: string, invalid?: string }>} */
       const provenance = new Map()
       // Role session ids already recognised from the relay's instruction entry.
       /** @type {Set<string>} */
@@ -633,16 +631,15 @@ export function createDefinition(dependencies = {}) {
       /**
        * Replace a session's proof with a permanent invalidation. The record
        * keeps only a display directory and the reason: no `created`, `pending`
-       * or `cwd` survives, so nothing later can turn it into trust. If the
-       * record is evicted instead, `noteProvenance` will hold the session as
-       * unproven and only a fresh live `session.created` could ever re-anchor
-       * it, which an existing session cannot produce.
+       * or `cwd` survives. Keep the refusal on an active Plan across cache eviction.
        * @param {string} sessionID
        * @param {string} reason
        */
       const invalidateProvenance = (sessionID, reason) => {
         const current = provenance.get(sessionID)
         const directory = current?.directory ?? ctx.location?.directory
+        const state = sessions.get(sessionID)
+        if (state) state.invalid = reason
         provenance.set(sessionID, {
           ...(typeof directory === "string" ? { directory } : {}),
           invalid: reason,
@@ -651,17 +648,8 @@ export function createDefinition(dependencies = {}) {
       }
 
       /**
-       * Freeze (or invalidate) a session's working-directory provenance from the
-       * request the host is about to send. Provenance is only established when
-       * this plugin instance has a live, verified `session.created` event for
-       * the session, the request's own `core/environment` entry is the session's
-       * original directory, and the request is still the first conversation
-       * turn. A fresh-looking transcript alone is only held as pending: a
-       * plugin reload cannot rebuild trust from visible messages. Only a
-       * verified checkpoint can bridge an immediate exit. A request never creates
-       * proof, only the live host event does, so an evicted record cannot be
-       * re-anchored by traffic. Every later request must still resolve to the
-       * frozen directory; the first mismatch is a permanent invalidation.
+       * Track the host's effective cwd across requests, including Build turns
+       * before Plan. Without creation evidence, hold it for bindPlanRequest.
        *
        * @param {string} sessionID
        * @param {{ system?: unknown, messages?: unknown }} input
@@ -670,69 +658,24 @@ export function createDefinition(dependencies = {}) {
         const environment = requestEnvironment(input?.system)
         const host = ctx.location?.directory
         const current = provenance.get(sessionID)
-        if (current) {
-          if (current.invalid) return
-          if (current.cwd === undefined) {
-            if (current.pending !== undefined) {
-              // The host has not proved the creation yet. Hold the turn, and
-              // refuse if a second request silently changed the directory.
-              if (!freshRequest(input?.messages)) {
-                invalidateProvenance(sessionID, "the session already had conversation history before the relay observed it")
-                return
-              }
-              if (!environment?.local) {
-                invalidateProvenance(sessionID, "the session working directory is not a local directory")
-                return
-              }
-              if (!sameDirectory(environment.directory, current.pending)) {
-                invalidateProvenance(sessionID, "the session working directory changed before its creation could be proven")
-                return
-              }
-              return
-            }
-            // A verified creation event exists; this is the first request.
-            if (!freshRequest(input?.messages)) {
-              invalidateProvenance(sessionID, "the session already had conversation history before the relay observed it")
-              return
-            }
-            if (!environment?.local) {
-              invalidateProvenance(sessionID, "the session working directory is not a local directory")
-              return
-            }
-            if (!sameDirectory(environment.directory, current.directory)) {
-              invalidateProvenance(sessionID, "the request working directory does not match the session's creation directory")
-              return
-            }
-            current.cwd = environment.directory
-            return
-          }
-          if (!environment?.local) {
-            invalidateProvenance(sessionID, "the session working directory is not a local directory")
-            return
-          }
-          if (!sameDirectory(environment.directory, current.cwd)) {
-            invalidateProvenance(sessionID, "the session working directory changed")
-          }
-          return
-        }
-        if (!freshRequest(input?.messages)) {
-          // Prior assistant/tool steps could already have moved the directory;
-          // no transcript shape can prove otherwise.
-          invalidateProvenance(sessionID, "the session already had conversation history before the relay observed it")
-          return
-        }
+        if (current?.invalid) return
         if (!environment?.local) {
           invalidateProvenance(sessionID, "the session working directory is not a local directory")
           return
         }
-        // Hold the first turn until the host's live creation event proves the
-        // original directory. If that event never arrives (a restart, or a
-        // session that predates this instance), it stays untrusted. This is
-        // deliberately not an anchor: only `handleSessionCreated` promotes it.
-        provenance.set(sessionID, {
-          ...(typeof host === "string" ? { directory: host } : {}),
-          pending: environment.directory,
-        })
+        if (!sameDirectory(environment.directory, current?.cwd ?? current?.pending ?? current?.directory ?? host)) {
+          invalidateProvenance(sessionID, current?.cwd || current?.pending
+            ? "the session working directory changed"
+            : "the request working directory does not match the session's creation directory")
+          return
+        }
+        if (current?.cwd) return
+        const history = current?.history || !freshRequest(input?.messages)
+        if (current?.created !== undefined && !history) {
+          current.cwd = environment.directory
+          return
+        }
+        provenance.set(sessionID, { ...current, directory: host, pending: environment.directory, history })
         boundMap(provenance)
       }
 
@@ -748,27 +691,11 @@ export function createDefinition(dependencies = {}) {
        */
       const verifyProvenance = (sessionID, info) => {
         const current = provenance.get(sessionID)
-        if (!current) {
-          return {
-            ok: false,
-            provenance: {
-              ...(typeof ctx.location?.directory === "string" ? { directory: ctx.location.directory } : {}),
-              invalid: "no live session creation event was observed; a session that predates this plugin instance cannot be proven",
-            },
-          }
-        }
-        if (current.invalid) return { ok: false, provenance: current }
-        if (current.cwd === undefined) {
-          return {
-            ok: false,
-            provenance: {
-              ...current,
-              invalid:
-                current.pending !== undefined
-                  ? "no live session creation event was observed; a session that predates this plugin instance cannot be proven"
-                  : "the first conversation request's working directory was not observed",
-            },
-          }
+        const invalid = sessions.get(sessionID)?.invalid
+        if (invalid) return { ok: false, provenance: { invalid } }
+        if (!current?.cwd || current.invalid) return { ok: false, provenance: current }
+        if (current.created !== info?.time?.created || info?.id !== sessionID) {
+          return { ok: false, provenance: { invalid: "the session changed since planning" } }
         }
         if (!sameDirectory(current.cwd, current.directory)) return { ok: false, provenance: current }
         const live = info?.location?.directory
@@ -795,6 +722,7 @@ export function createDefinition(dependencies = {}) {
             sessionID,
             directory,
             currentAgent: undefined,
+            invalid: provenance.get(sessionID)?.invalid,
             inPlan: false,
             moved: false,
             workspace: null,
@@ -891,7 +819,7 @@ export function createDefinition(dependencies = {}) {
         return null
       }
 
-      const enterPlan = async (state, initialPromptID) => {
+      const enterPlan = async (state, promptEntry) => {
         if (state.running) {
           // The relay owns the working tree; a native switch must not discard it.
           return
@@ -902,9 +830,7 @@ export function createDefinition(dependencies = {}) {
         const previousEntryID = state.planEntry?.messageID ?? state.lastEntryID
         state.planEntry = null
         await disposeWorkspace(state)
-        const entry = initialPromptID
-          ? { messageID: initialPromptID, initial: true }
-          : await bindPlanEntry(state, previousEntryID ?? null)
+        const entry = promptEntry ?? await bindPlanEntry(state, previousEntryID ?? null)
         if (!entry) {
           await notify(
             ctx,
@@ -913,11 +839,12 @@ export function createDefinition(dependencies = {}) {
           )
           return
         }
-        state.planEntry = entry
         state.lastEntryID = entry.messageID
         try {
           const workspace = await ensureWorkspace(state)
           await workspace.verifySource()
+          // The context hook waits on the event queue until this snapshot is usable.
+          state.planEntry = entry
           await checkpoint.save(state).catch(error => log("cannot save Plan entry", error))
         } catch (error) {
           state.planEntry = null
@@ -958,11 +885,11 @@ export function createDefinition(dependencies = {}) {
         const { sessionID, directory, workspace } = state
         const entry = receipt?.entry ?? state.planEntry
         if (!entry || !workspace || !state.baseline) {
-          throw new Error("No source snapshot for this Plan entry. Start a fresh Plan session in a clean checkout.")
+          throw new Error("No source snapshot for this Plan entry. Re-enter Plan in a clean checkout and ask for a fresh proposal.")
         }
         if (receipt) {
           if (provenance.has(sessionID) || sourceKey(workspace) !== receipt.source || info.time.created !== receipt.created) {
-            throw new Error("The saved Plan no longer matches this checkout or session. Start a fresh Plan session.")
+            throw new Error("The saved Plan no longer matches this checkout or session. Ask Plan to refresh the proposal in the intended checkout.")
           }
         } else {
           const proof = verifyProvenance(sessionID, info)
@@ -978,7 +905,7 @@ export function createDefinition(dependencies = {}) {
         }
         const captures = receipt ? [await recoverRules(ctx, receipt)] : planRules.get(sessionID)
         const rules = resolveCapturedRules(captures, messages, selected.messageID, selected.entryID)
-        if (!rules) throw new Error("Relay could not read the instruction state this Plan turn ran with. Start a fresh Plan session.")
+        if (!rules) throw new Error("Relay could not read the instruction state this Plan turn ran with. Ask Plan for a fresh proposal.")
         if (!sameDirectory(rules.workingDirectory, directory)) {
           throw new Error("The plan request resolved to a different working directory. Start a fresh Plan session.")
         }
@@ -1158,12 +1085,11 @@ export function createDefinition(dependencies = {}) {
       }
 
       /**
-       * A live creation event is the only positive proof. It is accepted once,
+       * A live creation event proves the original directory. It is accepted once,
        * only for a clean session in this plugin's own Location whose public
        * host state agrees that it was created by this event (see
        * `creationProof`), and it can promote a first request that arrived just
-       * before the event. A prior invalidation (move, fork, observed history)
-       * is never undone, and a record without this proof is never trusted.
+       * before the event. A late event must still agree with a live binding.
        * @param {any} event
        */
       const handleSessionCreated = async (event) => {
@@ -1177,18 +1103,18 @@ export function createDefinition(dependencies = {}) {
           return
         }
         const anchor = creationAnchor(event, ctx.location?.directory, ctx.location?.workspaceID)
-        if (!anchor) return
+        if (!anchor) {
+          invalidateProvenance(sessionID, "the creation event does not match this location")
+          return
+        }
         const current = provenance.get(anchor.sessionID)
-        if (current?.invalid || current?.created !== undefined) return
+        if (current?.invalid || (current?.created !== undefined && !current.rebound)) return
         let info
         let messages
         try {
           info = await ctx.session.get({ sessionID: anchor.sessionID })
           messages = await ctx.session.context({ sessionID: anchor.sessionID })
         } catch {
-          // Without the host's own creation record this instance cannot attest
-          // the session. A held first request stays unproven; nothing promotes
-          // it later because a request never mints proof.
           if (provenance.has(anchor.sessionID)) {
             invalidateProvenance(anchor.sessionID, "the host session could not be read to verify its creation")
           }
@@ -1210,7 +1136,7 @@ export function createDefinition(dependencies = {}) {
           return
         }
         // The record is a first request that arrived before this event.
-        if (latest.pending !== undefined) {
+        if (latest.pending !== undefined && !latest.history) {
           if (!sameDirectory(latest.pending, anchor.directory)) {
             invalidateProvenance(anchor.sessionID, "the request working directory does not match the session's creation directory")
             return
@@ -1280,6 +1206,7 @@ export function createDefinition(dependencies = {}) {
         const state = stateFor(sessionID, ctx.location.directory)
         const info = await ctx.session.get({ sessionID })
         if (state.moved) throw new Error("The session moved to another location. Start a fresh Plan session.")
+        if (state.invalid) throw new Error(provenanceRefusal({ invalid: state.invalid }, "run"))
         if (!idlePlan(info) || disposed || state.running || state.locked) {
           throw new Error("Relay needs an idle Plan session.")
         }
@@ -1297,7 +1224,7 @@ export function createDefinition(dependencies = {}) {
         try {
           if (!state.inPlan && !state.planEntry) {
             if (!state.lastEntryID && !provenance.has(sessionID)) receipt = await checkpoint.take(info)
-            if (!receipt) throw new Error("No verified Plan snapshot after reload. Start a fresh Plan session in this checkout.")
+            if (!receipt) throw new Error("No verified Plan snapshot after reload. Ask Plan to refresh the proposal in this same session.")
             receipt.created = info.time.created
             await ensureWorkspace(state)
           }
@@ -1316,7 +1243,7 @@ export function createDefinition(dependencies = {}) {
             const event = await Promise.race([recoverySwitch.promise, sleep(idleConfirmMs)])
             recoverySwitch = undefined
             if (event?.data.agent !== "build" || event.data.previous !== PLAN_AGENT || sequence(event) !== receipt.seq + 1) {
-              throw new Error("The session changed after the saved Plan. Start a fresh Plan session.")
+              throw new Error("The session changed after the saved Plan. Ask Plan for a fresh proposal.")
             }
           }
 
@@ -1364,19 +1291,31 @@ export function createDefinition(dependencies = {}) {
         }
       }
 
-      // OpenCode 2.5.1 writes no switch message when a session starts in Plan.
-      // Serialize the first request with switch events. A snapshot can precede
-      // session.created delivery, but verifyProvenance still requires live proof.
-      const bindInitialPlan = async (sessionID, promptID) => {
-        if (disposed || sessions.has(sessionID)) return
+      // Snapshot before the model answers, never at approval. A hook for a
+      // tool continuation or an already answered prompt cannot bind old work.
+      const bindPlanRequest = async (sessionID, promptID) => {
+        const proof = provenance.get(sessionID)
+        const existing = sessions.get(sessionID)
+        if (disposed || !proof || proof.invalid || existing?.invalid || existing?.moved ||
+            existing?.running || existing?.locked || commands.has(sessionID)) return
+        if (existing?.inPlan && (!existing.planEntry || proof.cwd)) return
         const info = await ctx.session.get({ sessionID })
-        if (info?.agent !== PLAN_AGENT || info.parentID || info.metadata?.relay?.parentSessionID) return
-        if (!sameDirectory(info.location?.directory, ctx.location.directory)) return
-        const messages = await ctx.session.context({ sessionID })
-        if (messages.length !== 1 || messages[0].type !== "user" || messages[0].id !== promptID) return
+        if (!isParentAt(ctx, info, ctx.location.directory, PLAN_AGENT) || info.id !== sessionID ||
+            !Number.isFinite(info.time?.created) || (proof.created !== undefined && proof.created !== info.time.created)) return
+        const messages = chronological(await ctx.session.context({ sessionID }))
+        const last = messages.findLast(m => ["user", "assistant", "agent-switched", "synthetic", "skill"].includes(m.type))
+        if (last?.type !== "user" || last.id !== promptID || contextTransition(messages)) return
         const state = stateFor(sessionID, ctx.location.directory)
-        state.currentAgent = PLAN_AGENT
-        await enterPlan(state, promptID)
+        if (!state.inPlan) {
+          state.currentAgent = PLAN_AGENT
+          await enterPlan(state, messages.length === 1
+            ? { messageID: promptID, initial: true }
+            : { messageID: promptID, prompt: true })
+        }
+        if (!state.planEntry || !state.workspace || !proof.pending || provenance.get(sessionID) !== proof) return
+        provenance.set(sessionID, {
+          directory: state.directory, cwd: proof.pending, created: info.time.created, rebound: true,
+        })
       }
 
       // Register the Plan-only contract before subscribing: the next Plan turn
@@ -1477,8 +1416,6 @@ export function createDefinition(dependencies = {}) {
             }
 
             const sessionID = input.sessionID
-            const prior = provenance.get(sessionID)
-            const firstRequest = !prior?.cwd && !prior?.pending && !prior?.invalid
             if (typeof sessionID === "string") noteProvenance(sessionID, input)
 
             if (input.agent !== PLAN_AGENT || !Array.isArray(input.system)) return
@@ -1488,8 +1425,9 @@ export function createDefinition(dependencies = {}) {
             // guidance the planner read through native reads. It is bound to
             // the request's anchor and tail, never to "the latest Plan turn".
             const captured = captureRequestPolicy({ system: input.system, messages: input.messages })
-            if (firstRequest && typeof sessionID === "string" && captured.anchorID && !provenance.get(sessionID)?.invalid) {
-              await enqueue(() => bindInitialPlan(sessionID, captured.anchorID))
+            if (typeof sessionID === "string" && captured.anchorID &&
+                (!sessions.get(sessionID)?.planEntry || provenance.get(sessionID)?.pending)) {
+              await enqueue(() => bindPlanRequest(sessionID, captured.anchorID))
             }
             let gaps = []
             try {

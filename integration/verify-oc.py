@@ -32,8 +32,8 @@ def expected_tree(run, base, changes):
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
 def scenario(mode='advisory', *, override=False):
-    recovery = mode in ('reload', 'gap', 'compact')
-    command = mode in ('command', 'command-reload', 'background')
+    recovery = mode in ('gap', 'compact')
+    command = mode in ('command', 'command-reload', 'reload', 'background')
     assert recovery or command or mode in ('initial','advisory','repair','check','manual','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     original = 'x' * 122719 + 'END_OF_ORIGINAL' if mode == 'command' else 'original'
