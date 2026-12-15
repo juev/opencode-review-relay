@@ -1,11 +1,18 @@
 import { Plugin } from "@opencode/plugin/tui"
+import { BoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { hidePlanBlock } from "./plan-block.js"
 import { activeRoles, relayParent, syncRole } from "./progress.js"
 
 export default Plugin.define({
   id: "review-relay",
-  setup({ data, keymap, ui, theme }) {
-    return ui.slot({
+  setup({ data, keymap, markdown, renderer, ui, theme }) {
+    const unregister = markdown.registerCodeBlockRenderer("relay-plan", (block, context) => {
+      if (!hidePlanBlock(block, context)) return context.defaultRender()
+      // Returning null would render the original code block.
+      return new BoxRenderable(renderer, { visible: false, height: 0 })
+    })
+    const removePanel = ui.slot({
       append: "session.composer.top",
       render(input) {
         // Attaching mid-turn or evicting a tab can leave a running session without its input.
@@ -60,5 +67,9 @@ export default Plugin.define({
         )
       },
     })
+    return () => {
+      unregister()
+      removePanel()
+    }
   },
 })

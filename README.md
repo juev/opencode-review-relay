@@ -28,7 +28,7 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 ## Run a plan
 
 1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Start directly in **Plan** or switch to **Plan** before the first prompt. Keep the session in that directory.
-2. Ask for the final plan. When it ends with a `relay-plan` block, switch out of **Plan** and choose **Run relay** in the confirmation form.
+2. Ask for the final plan. The terminal hides the `relay-plan` JSON in rendered Markdown. To inspect the steps, set `session.markdown` to `"source"` in `~/.config/opencode/cli.json`. When you're ready, switch out of **Plan** and choose **Run relay** in the confirmation form.
 3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. All steps share `maxFixRounds` (default: 3).
 4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 
 import { canonicalJson, extractJson } from "../src/core/json.js"
 import { parsePlan, pendingRecord, planHash, verifyPending } from "../src/core/plan.js"
+import { hidePlanBlock } from "../src/plan-block.js"
 
 const task = "Add a --json flag to the CLI"
 
@@ -25,6 +26,21 @@ function plannerOutput(overrides = {}) {
     ...overrides,
   })
 }
+
+test("rendered Markdown hides the Relay payload during streaming and after completion, but source keeps it", () => {
+  const raw = "```relay-plan\n" + plannerOutput() + "\n```"
+  const block = { raw, closed: true }
+  assert.equal(hidePlanBlock({ raw: raw.slice(0, 25), closed: false }, { conceal: true }), true)
+  assert.equal(hidePlanBlock(block, { conceal: true }), true)
+  assert.equal(hidePlanBlock(block, { conceal: false }), false)
+  assert.equal(block.raw, raw)
+})
+
+test("ordinary JSON and malformed plan examples stay visible", () => {
+  for (const raw of ["```json\n" + plannerOutput() + "\n```", "```relay-plan\nbad\n```", '```relay-plan\n{"steps":[]}\n```']) {
+    assert.equal(hidePlanBlock({ raw, closed: true }, { conceal: true }), false)
+  }
+})
 
 test("canonicalJson sorts keys and drops undefined", () => {
   assert.equal(canonicalJson({ b: 1, a: { d: 2, c: [3] } }), '{"a":{"c":[3],"d":2},"b":1}')
