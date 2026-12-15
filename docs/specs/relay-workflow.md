@@ -7,10 +7,45 @@ requirements and code. A separate reviewer checks the combined result.
 
 When a session starts in Plan, Relay binds the first user message and takes
 the Git snapshot before the first model response. An explicit switch to Plan
-starts a new snapshot and supersedes any earlier plan. Relay cannot reconstruct
-a missing snapshot on exit. It reports the refusal and starts no worker.
+starts a new snapshot and supersedes any earlier plan. Relay never treats the
+checkout at exit as evidence of its state at entry.
 Both paths require a verified session creation, an unchanged source and an
 explicit **Run relay** reply to the current approval form.
+
+### Recovery before approval
+
+Relay writes a versioned entry to plugin storage. Only a successful Plan turn
+with verified session creation and captured instructions can complete it.
+The record binds the session, directory, Git identity, tree, Plan entry,
+message and rule sources. It stores paths, identifiers and hashes rather than
+the conversation, file contents or permissions. Records above 64 KiB or
+older than 24 hours cannot restore a plan.
+
+After a reload, the Build switch must be the next durable event for that
+session. Relay consumes the record, opens the checkout again and checks the
+branch, HEAD, Git directory and clean tree. The plan must still match its
+message and the applicable instruction files must reproduce the captured
+rules exactly. The new form requires its own confirmation. Relay does not
+resume an old approval or an interrupted worker.
+
+Relay matches the instructions in the request that produced the plan.
+Later notices about Build’s tools or agent do not change that request.
+A project rule update or a newly discovered instruction file invalidates
+the plan, even while the approval form is open.
+
+If Build is busy at the switch, Relay requests an interrupt. It waits for
+an idle timestamp at or after the start of that turn. A late stop event can
+resume the handoff once. A different turn or agent cancels the wait.
+
+If a checkpoint is missing, an event intervened or compaction dropped the
+read history, Relay can offer **Replan** instead. This requires an identifiable
+text task and a clean checkout in the same location. Relay keeps the task
+in memory during Plan so it can survive compaction within that instance.
+Only a **Replan** reply creates a fresh, independent Plan session. Cancellation
+or failure releases the parent gate. If the task is unavailable, the user
+must submit it in a fresh session.
+
+### Roles
 
 The plan hash covers the task, dependencies, acceptance criteria and optional
 step context. Context contains short research notes, such as symbols, contract

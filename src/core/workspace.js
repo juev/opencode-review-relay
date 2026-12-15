@@ -1392,6 +1392,7 @@ export async function openWorkspace(directory, options = {}) {
 
   return {
     root, git: true, baseline, scratch, stage, diff, integrate, verifySource, dispose,
+    identity: Object.freeze({ branch, head, gitDir }),
     hasBaselineFile, readBaselineFile,
     apply: (candidateTree) => withStoreLock(() => applyCandidate(candidateTree)),
   }

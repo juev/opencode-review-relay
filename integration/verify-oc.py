@@ -32,12 +32,18 @@ def expected_tree(run, base, changes):
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
 def scenario(mode='advisory', *, override=False):
-    assert mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
+    recovery = mode in ('reload', 'replan', 'compact')
+    assert recovery or mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
         try:
             model = req['model']; history = json.dumps(req['messages'])
+            if mode == 'compact' and '## Objective' in history and '## Work State' in history:
+                headings = ['## Objective', '## Requirements', '## Decisions', '## Work State',
+                            '### Completed', '### Active', '### Blocked', '## Next Move',
+                            '## Relevant Files', '## Important Context']
+                return '\n\n'.join(heading + '\n- Fixture summary.' for heading in headings)
             if ('title' in history.lower() and len(history) < 2400 and 'fixture.txt contains correct followed by LF' not in history and model not in ('sol-route',) and 'review relay' not in history.lower() and 'plan-first code relay' not in history): return 'Fixture title'
             stats['routes'].append(model)
             if model in ('flash-test','flash-fix','sol-review'):
@@ -193,7 +199,7 @@ def scenario(mode='advisory', *, override=False):
         transcript = json.dumps(data['messages']) + data['statuses']
         assert run('git','symbolic-ref','HEAD').stdout.strip() == branch
         assert run('git','stash','list').stdout == stash_before
-        if mode in ('check','cancel','stale','oldplan','dirty','localonly'):
+        if recovery or mode in ('check','cancel','stale','oldplan','dirty','localonly'):
             assert run('git','rev-parse','HEAD').stdout.strip() == head_before
             assert run('git','show-ref','--head').stdout == refs_before
             assert (root/'.git/index').read_bytes() == index_bytes
@@ -243,7 +249,7 @@ def scenario(mode='advisory', *, override=False):
             assert any(r.get('action') == 'cd' and r.get('effect') == 'deny' for r in rules), rules
             if child.get('metadata', {}).get('relay', {}).get('role') == 'reviewer':
                 assert any(r.get('action') == 'edit' and r.get('effect') == 'deny' for r in rules), rules
-        if mode in ('cancel', 'stale', 'oldplan'):
+        if recovery or mode in ('cancel', 'stale', 'oldplan'):
             assert not data['sessions'] and not stats['writes'] and stats['review'] == 0
             assert 'sol-route' not in stats['routes'] and 'relay: approved' not in data['statuses']
             assert data['fixture'] == ('original\n' if mode != 'stale' else 'new outside edit\n')
@@ -283,6 +289,9 @@ def scenario(mode='advisory', *, override=False):
         print('PASS', {'initial':'direct Plan start','advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
 
 if __name__ == '__main__':
+    scenario('reload')
+    scenario('replan')
+    scenario('compact')
     scenario('initial')
     scenario('advisory')
     scenario('repair')

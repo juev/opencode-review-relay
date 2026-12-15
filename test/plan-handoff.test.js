@@ -72,13 +72,15 @@ function makeChannel() {
         event = await new Promise((resolve) => {
           const onAbort = () => {
             signal.removeEventListener("abort", onAbort)
+            waiters.splice(waiters.indexOf(deliver), 1)
             resolve(null)
           }
-          signal.addEventListener("abort", onAbort, { once: true })
-          waiters.push((value) => {
+          const deliver = value => {
             signal.removeEventListener("abort", onAbort)
             resolve(value)
-          })
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+          waiters.push(deliver)
         })
       }
       if (event === null || signal.aborted) break
@@ -112,7 +114,7 @@ function relayResult() {
   }
 }
 
-async function harness(t, { options: rawOptions = options, result = relayResult(), messages, sessionInfo = {}, idleConfirmMs, workspaceError, updateFails = 0, formFails = 0, restoreFails = 0, beforeBaseline, omitToolHook = false, creationEvent = true, creationDirectory, creationParentID, creationCreated = 900, sessionCreated = creationCreated, cacheLimit } = {}) {
+async function harness(t, { options: rawOptions = options, result = relayResult(), messages, sessionInfo = {}, idleConfirmMs, workspaceError, updateFails = 0, formFails = 0, restoreFails = 0, beforeBaseline, omitToolHook = false, creationEvent = true, creationDirectory, creationParentID, creationCreated = 900, sessionCreated = creationCreated, cacheLimit, storage } = {}) {
   const root = await makeRepo(t)
   if (beforeBaseline) await beforeBaseline(root)
   const baseline = await worktreeTree(root)
@@ -147,6 +149,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
       root,
       git: false,
       baseline,
+      identity: storage ? { branch: git(root, "symbolic-ref", "HEAD"), head: git(root, "rev-parse", "HEAD"), gitDir: path.join(root, ".git") } : undefined,
       disposed: false,
       hasBaselineFile: (name) => git(root, "ls-tree", "--name-only", "HEAD", "--", name) === name,
       async readBaselineFile(name) {
@@ -177,6 +180,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     ["plan", {}],
   ])
   const ctx = {
+    storage,
     agent: {
       list: async () => ({ data: [...profiles.keys()].map(id => ({ id })) }),
       async transform(apply) {
@@ -283,7 +287,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     ...(idleConfirmMs === undefined ? {} : { idleConfirmMs }),
     ...(cacheLimit === undefined ? {} : { cacheLimit }),
   })
-  const cleanup = await definition.setup(ctx)
+  let cleanup = await definition.setup(ctx)
 
   // The host publishes `session.created` when a session is actually created.
   // By default the fixture's parent was created after the plugin subscribed, so
@@ -358,7 +362,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
       system: systemParts,
       messages: (messages ?? history).map(wire),
     }
-    await hooks[0](input)
+    await hooks.at(-1)(input)
     return input
   }
 
@@ -422,7 +426,11 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     planRequest,
     enterPlanWithRules,
     defaultRules,
-    cleanup,
+    cleanup: () => cleanup(),
+    async reload() {
+      await cleanup()
+      cleanup = await definition.setup(ctx)
+    },
   }
 }
 
@@ -601,6 +609,195 @@ test("only the owning Location reports a missing Plan snapshot", async (t) => {
   assert.deepEqual(h.synthetics.map(s => s.sessionID), ["parent"])
   assert.equal(h.workspaces, 0)
   assert.equal(h.forms.length, 0)
+})
+
+function enableReplan(h) {
+  const created = []
+  const prompts = []
+  h.ctx.session.create = async input => {
+    created.push(input)
+    return { ...input, id: "fresh" }
+  }
+  h.ctx.session.prompt = async input => prompts.push(input)
+  return { created, prompts }
+}
+
+async function savedPlan(t, { initial = false, finish = true } = {}) {
+  const records = new Map()
+  const storage = {
+    get: async key => records.get(key),
+    set: async (key, value) => records.set(key, structuredClone(value)),
+    remove: async key => records.delete(key),
+  }
+  const h = await harness(t, {
+    storage, sessionInfo: { agent: PLAN_AGENT },
+    beforeBaseline: root => writeFile(path.join(root, ".git/info/exclude"), "AGENTS.md\n"),
+    ...(initial ? { messages: [{ id: "first", type: "user", text: "Add the v2 marker" }] } : {}),
+  })
+  t.after(h.cleanup)
+  const file = path.join(h.root, "AGENTS.md")
+  await writeFile(file, "private policy\n")
+  const system = [{ type: "text", metadata: { experimental: { instructions: [
+    { key: "core/instructions", text: `Instructions from: ${file}\nprivate policy\n` },
+  ] } } }]
+  if (initial) {
+    await h.planRequest({ system })
+    h.transcript.push(planAssistant("answer", planText))
+  } else await h.enterPlanWithRules({ system })
+  const event = (type, seq, data = {}) => h.channel.push({
+    type, durable: { aggregateID: "parent", seq }, data: { sessionID: "parent", ...data },
+  })
+  await waitFor(() => records.size === 1, "entry snapshot")
+  if (finish) {
+    event("session.execution.succeeded", 11)
+    await waitFor(() => [...records.values()].some(r => JSON.parse(r.raw).seq === 11), "complete Plan checkpoint")
+  }
+  assert.doesNotMatch(JSON.stringify([...records]), /private policy|Add the v2 marker|Here is the plan/)
+  await h.reload()
+  h.info.agent = "build"
+  const exit = (seq = 12) => {
+    h.recordSwitch("build", PLAN_AGENT)
+    event("session.agent.selected", seq, { agent: "build", previous: PLAN_AGENT })
+  }
+  return { ...h, ...enableReplan(h), file, records, exit, event }
+}
+
+for (const initial of [false, true]) {
+  test(`reload preserves the exact ${initial ? "initial" : "switched"} plan and requires a fresh approval`, async t => {
+    const h = await savedPlan(t, { initial })
+    h.exit()
+    await waitFor(() => h.forms.length === 1, "recovered form")
+    assert.equal(h.forms[0].metadata.relay.planHash, planHash(parseNativePlan(planText, { task: "Add the v2 marker" })))
+    assert.equal(h.records.size, 0)
+    assert.equal(h.runs.length, 0)
+    h.reply("form_1", "run")
+    h.reply("form_1", "run")
+    await waitFor(() => h.runs.length === 1 && h.updates.length === 2, "single confirmed run")
+    assert.deepEqual(h.updates.at(-1), [])
+    assert.equal(h.created.length, 0)
+  })
+}
+
+for (const change of ["draft", "sequence gap", "other branch", "other HEAD", "rules", "corrupt", "expired", "changed plan"]) {
+  test(`after reload ${change} permits only Replan, never execution`, async t => {
+    const h = await savedPlan(t, { finish: change !== "draft" })
+    const [stored] = h.records.values()
+    if (change === "other branch") git(h.root, "branch", "-m", "other")
+    if (change === "other HEAD") git(h.root, "commit", "--allow-empty", "-m", "same tree")
+    if (change === "rules") await writeFile(h.file, "new policy")
+    if (change === "changed plan") h.transcript.at(-1).content[0].text = planText.replace("Do it", "Do more")
+    if (change === "corrupt") stored.raw += " "
+    if (change === "expired") {
+      stored.raw = JSON.stringify({ ...JSON.parse(stored.raw), saved: 1 })
+      stored.checksum = rulesDigest(stored.raw)
+    }
+    h.exit(change === "sequence gap" ? 14 : 12)
+    await waitFor(() => h.forms.length === 1, "Replan form")
+    assert.equal(h.forms[0].metadata.relay.kind, "replan")
+    assert.deepEqual(h.formPermissions[0], DENY_ALL_PERMISSIONS)
+    h.reply("form_1", change === "corrupt" ? "run" : "cancel")
+    await waitFor(() => h.updates.length === 2, "gate restored")
+    assert.deepEqual(h.updates.at(-1), [])
+    assert.equal(h.created.length, 0)
+    assert.equal(h.runs.length, 0)
+  })
+}
+
+test("a failed Replan creation releases the original permissions and consumes the reply", async t => {
+  const h = await savedPlan(t, { finish: false })
+  const permissions = [{ action: "edit", resource: "*", effect: "deny" }]
+  h.info.permissions = permissions
+  let attempts = 0
+  h.ctx.session.create = async () => {
+    attempts++
+    throw new Error("creation failed")
+  }
+  h.exit()
+  await waitFor(() => h.forms.length === 1, "Replan form")
+  h.reply("form_1", "replan")
+  h.reply("form_1", "replan")
+  await waitFor(() => h.updates.length === 2, "parent unlocked")
+  assert.deepEqual(h.info.permissions, permissions)
+  assert.equal(attempts, 1)
+  assert.equal(h.prompts.length, 0)
+  assert.equal(h.runs.length, 0)
+  assert.ok(h.synthetics.some(s => s.text.includes("Replan failed")))
+})
+
+test("changed rules after recovery invalidate even the current Run reply", async t => {
+  const h = await savedPlan(t)
+  h.exit()
+  await waitFor(() => h.forms.length === 1, "recovered approval")
+  assert.equal(h.forms[0].metadata.relay.kind, "plan-approval")
+  await writeFile(h.file, "replacement policy")
+  h.reply("form_1", "run")
+  await waitFor(() => h.updates.length === 2, "gate restored")
+  assert.equal(h.runs.length, 0)
+})
+
+test("compaction can drop the task from context; Replan transfers it once into the same checkout", async t => {
+  const h = await initialPlan(t)
+  const { created, prompts } = enableReplan(h)
+  h.info.agent = "build"
+  h.transcript.splice(0, 1, { id: "compact", type: "compaction", status: "completed", summary: "untrusted summary" })
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.forms.length === 1, "Replan form")
+  assert.equal(h.forms[0].metadata.relay.kind, "replan")
+  h.reply("form_1", "replan")
+  h.reply("form_1", "replan")
+  await waitFor(() => h.updates.length === 2, "Replan completed")
+  assert.equal(created.length, 1)
+  assert.equal(created[0].agent, "plan")
+  assert.equal(created[0].location.directory, h.root)
+  assert.equal(created[0].parentID, undefined)
+  assert.equal(created[0].permissions, undefined)
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionID, "fresh")
+  assert.match(prompts[0].text, /Add the v2 marker/)
+  assert.match(prompts[0].text, /Here is the plan/)
+  assert.doesNotMatch(prompts[0].text, /untrusted summary|```relay-plan/)
+  assert.equal(h.runs.length, 0)
+  assert.deepEqual(h.updates.at(-1), [])
+})
+
+test("a newer idle turn cannot confirm the interrupted Build turn during polling", async t => {
+  const h = await harness(t, { sessionInfo: { agent: "build", time: { busy: 2, idle: 1 } }, idleConfirmMs: 1 })
+  t.after(h.cleanup)
+  await h.enterPlanWithRules()
+  h.ctx.session.interrupt = async () => {
+    h.info.time = { busy: 4, idle: 5 }
+    return { interrupted: true }
+  }
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.length || h.forms.length, "superseded handoff")
+  assert.equal(h.forms.length, 0)
+  assert.equal(h.updates.length, 0)
+  assert.ok(h.synthetics.some(s => s.text.includes("superseded")))
+})
+
+test("late idle retries the handoff once; a truncated plan can only be replanned", async t => {
+  const h = await harness(t, {
+    sessionInfo: { agent: "build", time: { busy: 2, idle: 1 }, interruptStaysBusy: 1 }, idleConfirmMs: 1,
+  })
+  t.after(h.cleanup)
+  const { created } = enableReplan(h)
+  await h.enterPlanWithRules()
+  h.transcript.at(-1).content[0].text = planText.slice(0, -5)
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.synthetics.some(s => s.text.includes("Waiting for idle")), "deferred exit")
+  assert.equal(h.forms.length, 0)
+  assert.equal(h.updates.length, 0)
+  h.info.time.idle = 3
+  for (const type of ["session.execution.interrupted", "session.idle"]) h.channel.push({ type, data: { sessionID: "parent" } })
+  await waitFor(() => h.forms.length === 1, "late handoff")
+  assert.equal(h.forms[0].metadata.relay.kind, "replan")
+  h.ctx.session.prompt = async () => { throw new Error("prompt failed") }
+  h.reply("form_1", "replan")
+  await waitFor(() => h.updates.length === 2, "failed prompt restored permissions")
+  assert.ok(h.synthetics.some(s => s.text.includes("Replan failed")))
+  assert.equal(created.length, 1)
+  assert.equal(h.runs.length, 0)
+  assert.equal(h.forms.length, 1)
 })
 
 test("leaving Plan only offers a bound form; switching away never executes", async (t) => {
@@ -897,7 +1094,7 @@ test("a failed restore keeps the Build agent gated and reports it", async (t) =>
 })
 
 test("a busy switch interrupts and requires confirmed idle before the form", async (t) => {
-  const h = await harness(t, { sessionInfo: { time: { busy: 2, idle: 1 } } })
+  const h = await harness(t, { sessionInfo: { agent: "build", time: { busy: 2, idle: 1 } } })
   t.after(h.cleanup)
 
   h.select(PLAN_AGENT, "build")
@@ -919,7 +1116,7 @@ test("a busy switch interrupts and requires confirmed idle before the form", asy
 
 test("an interrupt acknowledgement alone does not offer the form", async (t) => {
   const h = await harness(t, {
-    sessionInfo: { time: { busy: 2, idle: 1 }, interruptStaysBusy: 1 },
+    sessionInfo: { agent: "build", time: { busy: 2, idle: 1 }, interruptStaysBusy: 1 },
     idleConfirmMs: 60,
   })
   t.after(h.cleanup)
@@ -1104,6 +1301,10 @@ test("only a completed, native Plan response inside the entry is selected", () =
     null,
   )
   // An unfinished or errored response is withdrawn, not an approved plan.
+  assert.equal(selectNativePlan([
+    entry, user, planAssistant("a1", planText),
+    planAssistant("a2", planText.slice(0, -5), { finish: "length" }),
+  ], { entry: { messageID: "sw1" } }), null, "an interrupted revision cannot resurrect the previous plan")
   assert.equal(selectNativePlan([entry, user, planAssistant("a1", planText, { finish: "length" })], { entry: { messageID: "sw1" } }), null)
   assert.equal(
     selectNativePlan([entry, user, planAssistant("a1", planText, { time: { created: 1 } })], { entry: { messageID: "sw1" } }),
@@ -1358,6 +1559,41 @@ test("nested guidance the planner read is part of the bound policy", async (t) =
   await waitFor(() => h.forms.length === 1, "approval form")
   const expected = `${baseline}\n\nInstructions read during the approved Plan (in order):\n${nested.text}`
   assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(expected))
+})
+
+test("Build agent notices after the plan do not change the request at offer or confirmation", async t => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  await h.enterPlanWithRules()
+  h.recordSwitch("build", PLAN_AGENT)
+  const notice = (id, sources) => ({
+    id, type: "system", text: `Instructions updated: ${sources.join(", ")}`,
+    metadata: { notice: "instructions", instructionSources: sources },
+  })
+  h.transcript.push(notice("build", ["core/codemode", "core/skill-guidance", "core/agent"]))
+  h.transcript.push({ id: "ack", type: "user", text: "ОК" })
+  h.select("build", PLAN_AGENT, { record: false })
+  await waitFor(() => h.forms.length === 1, "approval despite the Build turn")
+  assert.equal(h.forms[0].metadata.relay.rulesHash, rulesDigest(h.defaultRules))
+  h.transcript.push(notice("tools", ["core/codemode", "core/skill-guidance"]))
+  h.reply("form_1", "run")
+  await waitFor(() => h.runs.length === 1, "confirmed plan")
+  assert.equal(h.runs[0].plan.task, "Add the v2 marker")
+})
+
+test("a real rule change after Plan still invalidates an open approval", async t => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  await h.enterPlanWithRules()
+  h.select("build", PLAN_AGENT)
+  await waitFor(() => h.forms.length === 1, "approval")
+  h.transcript.push({
+    id: "rules", type: "system", text: "New policy",
+    metadata: { notice: "instructions", instructionSources: ["core/agent", "core/instructions"] },
+  })
+  h.reply("form_1", "run")
+  await waitFor(() => h.updates.length === 2, "stale approval released")
+  assert.equal(h.runs.length, 0)
 })
 
 test("a policy update between the request and its plan fails closed", async (t) => {

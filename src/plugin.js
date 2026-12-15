@@ -14,6 +14,7 @@ import { ACTIVE_LOCATIONS, createOpencodeHost, registerRoleAgents } from "./adap
 import {
   captureRequestPolicy,
   carriesCapturedRules,
+  policyFromMessages,
   requestEnvironment,
   ruleDiscoveryGaps,
   rulesDigest,
@@ -22,6 +23,8 @@ import {
   stripStagePolicy,
 } from "./adapter/opencode-rules.js"
 import { ROLE_STAGES, stageTargets, stageViolation } from "./adapter/opencode-stage.js"
+import { checkpoints, planKey, recoverRules, sequence, sourceKey } from "./adapter/plan-checkpoint.js"
+import { canReplan, createReplanForm, replanInput, startReplan, taskText } from "./adapter/replan.js"
 import { parseConfig } from "./config.js"
 import { detectChecks } from "./core/auto-checks.js"
 import { nativePlanInstructions, parseNativePlan, planHash } from "./core/plan.js"
@@ -85,27 +88,20 @@ async function notify(ctx, sessionID, text) {
 }
 
 /**
- * A usable Plan response is a completed native Plan agent message. The host
- * records the producing agent (`agent`) and why the model stopped (`finish`);
- * neither may be inferred from position. `time.completed` is required when the
- * host exposes a timestamp block, so an unsettled or withdrawn turn is not
- * treated as an approved plan.
+ * Find the latest proposal before checking completion. An interrupted revision
+ * with a fence must invalidate the previous proposal, not disappear from view.
  * @param {any} message
  * @returns {string | null}
  */
-function assistantText(message) {
+function proposalText(message) {
   if (!message || message.type !== "assistant") return null
-  if (message.agent !== PLAN_AGENT) return null
-  if (message.error) return null
-  if (message.finish !== "stop") return null
-  if (message.time !== undefined && !Number.isFinite(message.time?.completed)) return null
+  if (message.agent !== PLAN_AGENT || message.finish === "tool-calls") return null
   const text = (Array.isArray(message.content) ? message.content : [])
     .filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text)
     .join("\n")
     .trim()
-  if (!text) return null
-  return text.slice(0, ASSISTANT_TEXT_LIMIT)
+  return PLAN_FENCE.test(text) ? text : null
 }
 
 /**
@@ -186,7 +182,7 @@ export function selectNativePlan(messages, options = {}) {
       if (entryIndex !== 0 || ordered[0].type !== "user" || planEntryOf(ordered)) {
         throw new RelayError("stale_plan_entry", "the initial Plan prompt was replaced or superseded")
       }
-    } else if (ordered[entryIndex]?.type !== "agent-switched" || ordered[entryIndex]?.agent !== PLAN_AGENT) {
+    } else if (planEntryOf(ordered)?.id !== entryID) {
       throw new RelayError("stale_plan_entry", "the bound Plan entry is not a native switch to Plan")
     }
   } else if (explicitEntry) {
@@ -216,8 +212,10 @@ export function selectNativePlan(messages, options = {}) {
   if ((options.requireExit || exitIndex < ordered.length) && !Number.isFinite(exitAt)) return null
   for (let index = exitIndex - 1; index > entryIndex; index -= 1) {
     const message = ordered[index]
-    const text = assistantText(message)
-    if (!text || !PLAN_FENCE.test(text)) continue
+    const text = proposalText(message)
+    if (!text) continue
+    if (message.error || message.finish !== "stop" || text.length > ASSISTANT_TEXT_LIMIT) return null
+    if (message.time !== undefined && !Number.isFinite(message.time?.completed)) return null
     if (exitAt !== undefined && message.time.completed >= exitAt) return null
     // At direct startup the entry is itself the first eligible task.
     const task = taskBefore(ordered, index, initial ? entryIndex - 1 : entryIndex)
@@ -254,6 +252,15 @@ export function isBusy(info) {
   const busy = info?.time?.busy
   const idle = info?.time?.idle
   return typeof busy === "number" && (typeof idle !== "number" || busy > idle)
+}
+
+// The host may clear busy on completion. An old idle timestamp alone cannot
+// prove that the interrupted turn stopped, and a newer turn supersedes it.
+function turnStatus(info, busy, agent) {
+  const time = info?.time
+  if (!time) return "waiting"
+  if (info.agent !== agent || (time.busy != null && time.busy !== busy)) return "superseded"
+  return Number.isFinite(time.idle) && time.idle >= busy ? "idle" : "waiting"
 }
 
 /**
@@ -300,7 +307,10 @@ export function resolveCapturedRules(captures, messages, messageID, entryID) {
   }
   if (anchorIndex < 0) return null
   const anchorID = ordered[anchorIndex].id
-  const tail = storedTailDigests(ordered, anchorIndex)
+  // Build can emit agent/tool notices before the handoff or the form reply.
+  // They were never in Plan's request. Later policy changes still invalidate it.
+  if (policyFromMessages(ordered.slice(planIndex + 1)).events.length) return null
+  const tail = storedTailDigests(ordered.slice(0, planIndex), anchorIndex)
   const matches = captures.filter(
     (capture) => capture?.entryID === entryID && capture.anchorID === anchorID,
   )
@@ -593,6 +603,7 @@ export function createDefinition(dependencies = {}) {
 
       /** @type {Map<string, any>} */
       const sessions = new Map()
+      const checkpoint = checkpoints(ctx)
       // Instruction state captured from each Plan request, per parent session.
       // Captures carry their Plan entry id, so an older entry's rules never apply.
       /** @type {Map<string, Array<{ messageID?: string, entryID?: string, text: string }>>} */
@@ -656,8 +667,8 @@ export function createDefinition(dependencies = {}) {
        * the session, the request's own `core/environment` entry is the session's
        * original directory, and the request is still the first conversation
        * turn. A fresh-looking transcript alone is only held as pending: a
-       * plugin reload loses every creation proof, so an old reverted session
-       * cannot rebuild trust from visible messages. A request never creates
+       * plugin reload cannot rebuild trust from visible messages. Only a
+       * verified checkpoint can bridge an immediate exit. A request never creates
        * proof, only the live host event does, so an evicted record cannot be
        * re-anchored by traffic. Every later request must still resolve to the
        * frozen directory; the first mismatch is a permanent invalidation.
@@ -796,6 +807,9 @@ export function createDefinition(dependencies = {}) {
             currentAgent: undefined,
             inPlan: false,
             deferred: false,
+            moved: false,
+            recovered: null,
+            task: undefined,
             workspace: null,
             baseline: null,
             planEntry: null,
@@ -817,6 +831,8 @@ export function createDefinition(dependencies = {}) {
         const workspace = state.workspace
         state.workspace = null
         state.baseline = null
+        state.recovered = null
+        state.task = undefined
         if (workspace && typeof workspace.dispose === "function") {
           try {
             await workspace.dispose()
@@ -893,9 +909,9 @@ export function createDefinition(dependencies = {}) {
        * stopped: 2.5.1 can return `interrupted: true` while the turn is still
        * running. Poll the session until its latest idle timestamp wins.
        * @param {any} state
-       * @returns {Promise<boolean>}
+       * @param {number} busy
        */
-      const confirmIdle = async (state) => {
+      const confirmIdle = async (state, busy) => {
         const deadline = Date.now() + idleConfirmMs
         while (!disposed) {
           let info = null
@@ -904,11 +920,11 @@ export function createDefinition(dependencies = {}) {
           } catch {
             info = null
           }
-          if (info && !isBusy(info)) return true
-          if (Date.now() >= deadline) return false
+          const result = turnStatus(info, busy, state.currentAgent)
+          if (result !== "waiting" || Date.now() >= deadline) return result
           await sleep(idlePollMs)
         }
-        return false
+        return "waiting"
       }
 
       /**
@@ -941,6 +957,7 @@ export function createDefinition(dependencies = {}) {
           return
         }
         await clearPending(state, "Plan was reopened")
+        await checkpoint.forget(state.sessionID)
         await unlock(state)
         state.deferred = false
         state.inPlan = true
@@ -963,6 +980,7 @@ export function createDefinition(dependencies = {}) {
         try {
           const workspace = await ensureWorkspace(state)
           await workspace.verifySource()
+          await checkpoint.save(state).catch(error => log("cannot save Plan entry", error))
         } catch (error) {
           state.planEntry = null
           await disposeWorkspace(state)
@@ -971,6 +989,102 @@ export function createDefinition(dependencies = {}) {
             state.sessionID,
             `relay: Plan entry refused. Preserve your changes, then re-enter Plan in a clean Git working tree on a branch and ask for a fresh plan.\n${errorLine(error)}`,
           )
+        }
+      }
+
+      // Only a completed, proven Plan turn can seal the entry snapshot.
+      // A reload mid-generation leaves a draft, never an executable receipt.
+      const sealPlan = async event => {
+        const sessionID = event.data?.sessionID
+        const state = sessions.get(sessionID)
+        if (!ctx.storage || !state?.inPlan || !state.planEntry || !state.workspace || sequence(event) === null) return
+        const info = await ctx.session.get({ sessionID })
+        if (!verifyProvenance(sessionID, info).ok || info.agent !== PLAN_AGENT) return
+        const messages = await ctx.session.context({ sessionID })
+        if (contextTransition(messages)) return
+        let selected
+        try {
+          selected = selectNativePlan(messages, { maxSteps: config.maxSteps, entry: state.planEntry })
+        } catch {
+          return // A partial plan is handled on exit, just as in a live session.
+        }
+        if (!selected || chronological(messages).findLast(m => m.type === "assistant")?.id !== selected.messageID) return
+        const rules = resolveCapturedRules(planRules.get(sessionID), messages, selected.messageID, selected.entryID)
+        if (!rules) return
+        await checkpoint.save(state, provenance.get(sessionID), { info, seq: sequence(event), selected, rules })
+      }
+
+      const restorePlan = async (state, event, info) => {
+        const { sessionID } = state
+        if (configError || provenance.has(sessionID) || state.lastEntryID || state.pending || state.running || state.moved) return
+        const receipt = await checkpoint.take(event, info)
+        if (!receipt) return
+        const messages = await ctx.session.context({ sessionID })
+        if (contextTransition(messages)) return
+        const selected = selectNativePlan(messages, { maxSteps: config.maxSteps, entry: receipt.entry, requireExit: true })
+        if (!selected || planKey(selected) !== receipt.plan) return
+        const rules = await recoverRules(ctx, receipt)
+        if (!rules || !resolveCapturedRules([rules], messages, selected.messageID, selected.entryID)) return
+        const workspace = await ensureWorkspace(state)
+        if (sourceKey(workspace) !== receipt.source || provenance.has(sessionID) || disposed) return
+        state.planEntry = receipt.entry
+        state.lastEntryID = receipt.entry.messageID
+        state.recovered = receipt
+        planRules.set(sessionID, [rules])
+        provenance.set(sessionID, { directory: state.directory, cwd: state.directory, created: info.time.created })
+        boundMap(provenance)
+      }
+
+      const offerReplan = async (state, reason) => {
+        const { sessionID, directory } = state
+        const manual = `${reason} Start a fresh session in Plan in the intended clean checkout and submit the task again.`
+        if (state.pending || state.running || disposed) return
+        try {
+          if (!ctx.session.create || !ctx.session.prompt) return await notify(ctx, sessionID, manual)
+          const info = await ctx.session.get({ sessionID })
+          const messages = chronological(await ctx.session.context({ sessionID }))
+          const input = replanInput(messages, state.task)
+          if (!input || !canReplan(ctx, info, directory) || isBusy(info) || state.moved ||
+              messages.some(m => m.type === "location-switched")) {
+            await notify(ctx, sessionID, manual)
+            return
+          }
+          const workspace = await ensureWorkspace(state)
+          await workspace.verifySource()
+          if (!state.locked) {
+            state.previousPermissions = info.permissions
+            await ctx.session.update({ sessionID, permissions: DENY_ALL_PERMISSIONS })
+            state.locked = true
+          }
+          state.pending = await createReplanForm(ctx, state, reason, input)
+        } catch (error) {
+          await notify(ctx, sessionID, `${manual} ${errorLine(error)}`)
+        } finally {
+          if (!state.pending) {
+            await unlock(state)
+            await disposeWorkspace(state)
+          }
+        }
+      }
+
+      const replyReplan = async (state, pending, decision) => {
+        const { sessionID } = state
+        try {
+          if (decision !== "replan" || disposed) return
+          const info = await ctx.session.get({ sessionID })
+          const messages = chronological(await ctx.session.context({ sessionID }))
+          const input = replanInput(messages, state.task)
+          if (!canReplan(ctx, info, pending.directory) || isBusy(info) ||
+              input?.exitID !== pending.input.exitID || input?.prompt !== pending.input.prompt ||
+              messages.some(m => m.type === "location-switched")) throw new Error("the source session changed")
+          await state.workspace.verifySource()
+          const id = await startReplan(ctx, pending, { ...info, permissions: state.previousPermissions })
+          await notify(ctx, sessionID, `relay: open the new Plan session with opencode -s ${id} in ${pending.directory}. Review its plan before choosing Run relay.`)
+        } catch (error) {
+          await notify(ctx, sessionID, `relay: Replan failed. Open a fresh Plan session in the intended checkout and submit the task again. ${errorLine(error)}`)
+        } finally {
+          await unlock(state)
+          await disposeWorkspace(state)
         }
       }
 
@@ -1052,7 +1166,6 @@ export function createDefinition(dependencies = {}) {
           return
         }
 
-        let ready = false
         try {
           let snapshot
           try {
@@ -1094,7 +1207,8 @@ export function createDefinition(dependencies = {}) {
           // before the form exists instead of replaying a mixed chronology.
           const transition = contextTransition(messages)
           if (transition) {
-            await notify(ctx, state.sessionID, transitionRefusal(transition, "offer"))
+            if (transition.kind === "compaction") await offerReplan(state, transitionRefusal(transition, "offer").split("\n")[0])
+            else await notify(ctx, state.sessionID, transitionRefusal(transition, "offer"))
             return
           }
 
@@ -1102,10 +1216,17 @@ export function createDefinition(dependencies = {}) {
           try {
             selected = selectNativePlan(messages, { maxSteps: config.maxSteps, entry: state.planEntry, requireExit: true })
           } catch (error) {
-            await notify(ctx, state.sessionID, errorLine(error))
+            if (error.code === "invalid_plan") await offerReplan(state, errorLine(error))
+            else await notify(ctx, state.sessionID, errorLine(error))
             return
           }
           if (!selected) {
+            const ordered = chronological(messages)
+            const start = ordered.findIndex(m => m.id === state.planEntry.messageID)
+            if (ordered.slice(start + 1).some(proposalText)) {
+              await offerReplan(state, "Relay could not verify a complete plan before the switch.")
+              return
+            }
             await notify(
               ctx,
               state.sessionID,
@@ -1114,13 +1235,14 @@ export function createDefinition(dependencies = {}) {
             return
           }
 
+          if (state.recovered && (planKey(selected) !== state.recovered.plan ||
+              !await recoverRules(ctx, state.recovered).catch(() => null))) {
+            await offerReplan(state, "The saved plan or instructions changed.")
+            return
+          }
           const boundRules = resolveCapturedRules(planRules.get(state.sessionID), messages, selected.messageID, selected.entryID)
           if (!boundRules) {
-            await notify(
-              ctx,
-              state.sessionID,
-              "relay: could not read the instruction state this Plan turn ran with; nothing was offered. Re-enter Plan and ask for a fresh plan.",
-            )
+            await offerReplan(state, "relay: could not read the instruction state this Plan turn ran with.")
             return
           }
           // The exact request that produced the plan must have resolved to the
@@ -1128,7 +1250,7 @@ export function createDefinition(dependencies = {}) {
           // session's, so a turn that cd'd between steps cannot slip through.
           const proof = verifyProvenance(state.sessionID, info)
           if (!proof.ok) {
-            await notify(ctx, state.sessionID, provenanceRefusal(proof.provenance, "offer"))
+            await offerReplan(state, provenanceRefusal(proof.provenance, "offer").split("\n")[0])
             return
           }
           const frozen = provenance.get(state.sessionID)
@@ -1221,9 +1343,8 @@ export function createDefinition(dependencies = {}) {
             directory: state.directory,
             rules: boundRules.text,
           }
-          ready = true
         } finally {
-          if (!ready) {
+          if (!state.pending) {
             await unlock(state)
             state.planEntry = null
             await disposeWorkspace(state)
@@ -1243,15 +1364,9 @@ export function createDefinition(dependencies = {}) {
         const observed = state.inPlan
         state.inPlan = false
         if (disposed || state.pending || state.running || state.deferred) return
-        if (!state.planEntry) {
-          // enterPlan already reported any failure to bind or verify a snapshot.
-          if (!observed) {
-            const reason = configError ? errorLine(configError) :
-              "relay: no source snapshot for this Plan session. Start a fresh session in Plan and ask for a new plan."
-            await notify(ctx, state.sessionID, reason)
-          }
-          return
-        }
+        // A live entry failure has already been reported by enterPlan.
+        if (!state.planEntry && observed) return
+        if (configError) return await notify(ctx, state.sessionID, errorLine(configError))
         let info
         try {
           info = await ctx.session.get({ sessionID: state.sessionID })
@@ -1262,29 +1377,32 @@ export function createDefinition(dependencies = {}) {
           // A Build turn is already running after the switch. Stop it and wait
           // for a confirmed idle session: in 2.5.1 `interrupted: true` is only
           // an acknowledgement and the turn may still be writing.
-          state.deferred = true
+          state.deferred = { busy: info.time.busy }
           try {
             await ctx.session.interrupt({ sessionID: state.sessionID, resume: false })
           } catch (error) {
             console.warn(`relay: could not interrupt the busy parent session: ${error?.message ?? error}`)
           }
-          const idle = await confirmIdle(state)
+          const result = await confirmIdle(state, state.deferred.busy)
           if (disposed) return
-          state.deferred = false
-          if (!idle) {
-            state.planEntry = null
+          if (result === "waiting") {
+            // The acknowledgement can precede idle by seconds. Leave the
+            // event queue free to process a late stop or a superseding entry.
             await notify(
               ctx,
               state.sessionID,
-              "relay: could not confirm the Build turn stopped; nothing was offered. Re-enter Plan after it stops.",
+              "relay: could not confirm the Build turn stopped. Waiting for idle before checking the plan.",
             )
-            await disposeWorkspace(state)
             return
           }
-          await offerApproval(state)
-          return
+          return await finishDeferred(state, result)
         }
-        await offerApproval(state)
+        await offerAfterExit(state)
+      }
+
+      const offerAfterExit = async state => {
+        if (state.planEntry) return await offerApproval(state)
+        await offerReplan(state, "relay: no source snapshot for this Plan session could be verified.")
       }
 
       /**
@@ -1367,8 +1485,8 @@ export function createDefinition(dependencies = {}) {
             } catch (error) {
               console.warn(`relay: could not interrupt the busy parent session: ${error?.message ?? error}`)
             }
-            const idle = await confirmIdle(state)
-            if (!idle) {
+            const result = await confirmIdle(state, info.time.busy)
+            if (result !== "idle") {
               await notify(
                 ctx,
                 state.sessionID,
@@ -1445,6 +1563,10 @@ export function createDefinition(dependencies = {}) {
           }
 
           const boundRules = resolveCapturedRules(planRules.get(state.sessionID), messages, selected.messageID, selected.entryID)
+          if (state.recovered && !await recoverRules(ctx, state.recovered).catch(() => null)) {
+            await notify(ctx, state.sessionID, "relay: recovered rules changed; nothing was run. Start a fresh Plan session.")
+            return
+          }
           if (!boundRules || boundRules.text !== pending.rules) {
             await notify(
               ctx,
@@ -1566,7 +1688,7 @@ export function createDefinition(dependencies = {}) {
         if (previous === undefined && data.agent !== PLAN_AGENT) {
           previous = await priorAgent(sessionID, data.agent)
         }
-        if (data.agent === state.currentAgent && data.previous === undefined) return
+        if (data.agent === state.currentAgent) return
         state.currentAgent = data.agent
 
         if (data.agent === PLAN_AGENT) {
@@ -1575,6 +1697,9 @@ export function createDefinition(dependencies = {}) {
           return
         }
         if (previous === PLAN_AGENT || state.inPlan) {
+          if (!state.inPlan && !state.planEntry) {
+            await restorePlan(state, event, info).catch(error => log("cannot restore Plan checkpoint", error))
+          } else await checkpoint.forget(sessionID)
           await leavePlan(state)
         }
       }
@@ -1585,8 +1710,20 @@ export function createDefinition(dependencies = {}) {
         if (!sessionID) return
         const state = sessions.get(sessionID)
         if (!state?.deferred || state.inPlan || state.pending || state.running) return
+        const info = await ctx.session.get({ sessionID })
+        await finishDeferred(state, turnStatus(info, state.deferred.busy, state.currentAgent))
+      }
+
+      const finishDeferred = async (state, result) => {
+        if (result === "waiting" || disposed) return
         state.deferred = false
-        await offerApproval(state)
+        if (result === "superseded") {
+          state.planEntry = null
+          await disposeWorkspace(state)
+          await notify(ctx, state.sessionID, "relay: another turn superseded the pending handoff. Ask Plan for a fresh plan.")
+          return
+        }
+        await offerAfterExit(state)
       }
 
       /** @param {any} event */
@@ -1596,6 +1733,11 @@ export function createDefinition(dependencies = {}) {
         if (!state?.pending || state.pending.formID !== data.id) return
         const pending = state.pending
         const decision = data.answer?.decision
+        if (pending.kind === "replan") {
+          state.pending = null
+          state.planEntry = null
+          return await replyReplan(state, pending, decision)
+        }
         if (decision !== "run") {
           state.pending = null
           await unlock(state)
@@ -1623,6 +1765,7 @@ export function createDefinition(dependencies = {}) {
       const handleSessionDeleted = async (event) => {
         const sessionID = event?.data?.sessionID
         if (!sessionID) return
+        await checkpoint.forget(sessionID)
         const state = sessions.get(sessionID)
         if (!state || state.running) return
         sessions.delete(sessionID)
@@ -1637,17 +1780,19 @@ export function createDefinition(dependencies = {}) {
        * A native move is durably invalidating, independent of the transcript: a
        * later commit/revert can remove the `location-switched` message, so the
        * relay must not depend on seeing it. The first move permanently poisons
-       * the session's cwd provenance for this plugin instance; a reload loses
-       * both the poison and the rule captures, so it fails closed at the
-       * handoff instead of re-trusting the session.
+       * the session's cwd provenance. Even if a reload misses the move, its
+       * sequence breaks adjacency between the checkpoint and the Plan exit.
        * @param {any} event
        */
       const handleSessionMoved = async (event) => {
         const sessionID = event?.data?.sessionID
         if (!sessionID) return
         invalidateProvenance(sessionID, "the session moved to another location")
+        await checkpoint.forget(sessionID)
         const state = sessions.get(sessionID)
         if (!state || state.running) return
+        state.moved = true
+        state.deferred = false
         if (state.pending) {
           const pending = state.pending
           state.pending = null
@@ -1771,6 +1916,22 @@ export function createDefinition(dependencies = {}) {
             return await handleSessionForked(event)
           case "session.agent.selected":
             return await handleAgentSelected(event)
+          case "session.inbox.delivered": {
+            // The context hook receives model messages, not the native switch.
+            // Remember only user text from this entry before compaction drops it.
+            const sessionID = event.data.sessionID
+            const state = sessions.get(sessionID)
+            if (!state?.inPlan || !state.planEntry) return
+            const messages = chronological(await ctx.session.context({ sessionID }))
+            const index = messages.findIndex(m => m.id === state.planEntry.messageID)
+            if (index >= 0) state.task = taskText(messages.slice(index))
+            return
+          }
+          case "session.execution.succeeded":
+            await sealPlan(event)
+            return await handleIdle(event)
+          case "session.execution.interrupted":
+          case "session.execution.failed":
           case "session.idle":
             return await handleIdle(event)
           case "form.replied":
@@ -1804,6 +1965,7 @@ export function createDefinition(dependencies = {}) {
         const state = stateFor(sessionID, ctx.location.directory)
         state.currentAgent = PLAN_AGENT
         await enterPlan(state, promptID)
+        state.task = taskText(messages)
       }
 
       // Register the Plan-only contract before subscribing: the next Plan turn
@@ -1941,6 +2103,7 @@ export function createDefinition(dependencies = {}) {
                 gaps,
                 text: captured.text,
                 provenance: captured.provenance,
+                readTargets: captured.readTargets,
                 ...(captured.workingDirectory === undefined ? {} : { workingDirectory: captured.workingDirectory }),
               })
               if (list.length > 64) list.splice(0, list.length - 64)
@@ -1978,6 +2141,10 @@ export function createDefinition(dependencies = {}) {
             "session.created",
             "session.forked",
             "session.agent.selected",
+            "session.inbox.delivered",
+            "session.execution.succeeded",
+            "session.execution.interrupted",
+            "session.execution.failed",
             "session.idle",
             "form.replied",
             "form.cancelled",

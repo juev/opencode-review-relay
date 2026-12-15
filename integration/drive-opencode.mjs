@@ -89,14 +89,40 @@ if (mode === 'dirty') {
   await until(async () => (await inbox()).filter(refused).length >= 2, 'second dirty entry refusal');
 } else {
   await planTurn(task);
+  if (mode === 'compact') {
+    await client.session.compact({ sessionID }, call);
+    await client.experimental.session.wait({ sessionID }, call);
+    await until(async () => (await messages()).some(m => m.type === 'compaction' && m.status === 'completed'), 'compaction');
+  }
+  if (mode === 'reload' || mode === 'replan') {
+    await client.location.reload({ location: { directory } }, call);
+    await until(async () => (await pluginActive())?.state?.status === 'active', 'Relay reload');
+    // A rename between checkpoint and exit breaks durable event adjacency.
+    if (mode === 'replan') await client.session.update({ sessionID, title: 'After reload' }, call);
+  }
   await switchTo('build');
+  if (mode === 'replan' || mode === 'compact') {
+    const form = await until(async () => (await client.session.form.list({ sessionID }, call))
+      .find(f => f.metadata?.relay?.kind === 'replan'), 'Replan');
+    await expectGated();
+    if ((await approvalForms()).length) throw new Error('Unverified plan offered');
+    await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: 'replan' } }, call);
+    await expectRestored();
+    const next = await until(async () => (await client.session.list({}, call)).data
+      .find(s => s.id !== sessionID && s.title.startsWith('Replan')), 'new Plan session');
+    if (next.agent !== 'plan' || next.parentID || next.location.directory !== directory) throw new Error('invalid Replan location');
+    sessionID = next.id;
+    await until(async () => (await messages()).some(m => m.type === 'user' && m.text.includes(task)), 'replanned task');
+    await client.experimental.session.wait({ sessionID }, call);
+    await switchTo('build');
+  }
   const form = await until(async () => (await approvalForms())[0], 'plan approval');
   const expected = { workflow: 'make -f Makefile test', check: 'npm test' }[mode];
   if (expected && !form.fields[0].description.includes(expected)) throw new Error(`missing check: ${expected}`);
   if (fixture() !== 'original\n') throw new Error('unexpected write before approval');
   await expectGated();
   if (mode === 'stale') writeFileSync(directory + '/fixture.txt', 'new outside edit\n');
-  const cancel = mode === 'cancel' || mode === 'oldplan';
+  const cancel = ['cancel', 'oldplan', 'reload', 'replan', 'compact'].includes(mode);
   await client.session.form.reply({ sessionID, formID: form.id, answer: { decision: cancel ? 'cancel' : 'run' } }, call);
   const terminal = cancel ? /plan discarded/ : mode === 'stale' ? /refusing to start.*source changed/ : /relay: (approved|failed|stopped)/;
   if (!cancel && mode !== 'stale' && mode !== 'check') {
