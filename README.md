@@ -27,7 +27,7 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 
 ## Run a plan
 
-1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Select **Plan** before the first prompt. Use the planning model of your choice and keep the session in that directory.
+1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Start directly in **Plan** or switch to **Plan** before the first prompt. Keep the session in that directory.
 2. Ask for the final plan. When it ends with a `relay-plan` block, switch out of **Plan** and choose **Run relay** in the confirmation form.
 3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. All steps share `maxFixRounds` (default: 3).
 4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
@@ -71,6 +71,8 @@ Make takes precedence. Without a `test:` rule, Relay needs exactly one match: Go
 To keep full logs, set `checkLog` to the absolute path of a trusted Node script implementing `create -- /bin/sh -c <command>` and `record <kind> <exit-code> <log-path>`. The first call creates the file and prints its path. `kind` defaults to `check`; `test`, `build` and `lint` are also supported. Relay reports log paths to the parent and sends at most the last 800 characters of failed output to the repair session. Stage receipts never replace the parent session's verification.
 
 ## Workspace limits
+
+Relay accepts up to 128 MiB per file, 256 MiB in total and 20,000 files per snapshot.
 
 Stages do not contain ignored files such as local dependencies and caches. Make sure your checks can run from a fresh checkout. Submodules and nested repositories are unsupported.
 

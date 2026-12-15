@@ -45,9 +45,12 @@ async function switchTo(agent) {
   await client.session.switchAgent({ sessionID, agent }, call);
 }
 async function planTurn(text) {
-  await switchTo('plan');
+  if (mode !== 'initial') await switchTo('plan');
   await client.session.prompt({ sessionID, text }, call);
   await client.experimental.session.wait({ sessionID }, call);
+  if (mode === 'initial' && (await messages()).some(m => m.type === 'agent-switched')) {
+    throw new Error('Expected a direct Plan start without an agent switch');
+  }
 }
 async function expectGated() {
   const parent = await info();
@@ -74,7 +77,8 @@ for (const id of ['relay-worker', 'relay-fixer', 'relay-reviewer']) {
 const visible = agents.filter(a => a.mode !== 'subagent' && !a.hidden).map(a => a.id).sort();
 const expected = mode === 'workflow' ? ['author', 'build', 'inspector', 'plan'] : ['build', 'plan'];
 if (visible.join() !== expected.join()) throw new Error(`Unexpected agent switcher: ${visible}`);
-({ id: sessionID } = await client.session.create({ location: { directory }, title: 'Relay parent', agent: 'build' }, call));
+const agent = mode === 'initial' ? 'plan' : 'build';
+({ id: sessionID } = await client.session.create({ location: { directory }, title: 'Relay parent', agent }, call));
 if (mode === 'dirty') {
   await switchTo('plan');
   const refused = (entry) => /Plan entry refused.*clean Git working tree/.test(entry);

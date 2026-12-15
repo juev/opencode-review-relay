@@ -32,7 +32,7 @@ def expected_tree(run, base, changes):
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
 def scenario(mode='advisory', *, override=False):
-    assert mode in ('advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
+    assert mode in ('initial','advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
@@ -78,7 +78,7 @@ def scenario(mode='advisory', *, override=False):
                     if decoy and done == 1:
                         # A stage copy of an instruction file must never become policy.
                         return {'tool_calls':[{'index':0,'id':'call_agents_'+model,'type':'function','function':{'name':'write','arguments':json.dumps({'path':'AGENTS.md','content':'CANDIDATE_ONLY_RULE\n'})}}]}
-                    content = 'correct\n' if mode in ('advisory','decoy') or model == 'flash-fix' or repair else 'defective\n'
+                    content = 'correct\n' if mode in ('initial','advisory','decoy') or model == 'flash-fix' or repair else 'defective\n'
                     return {'tool_calls':[{'index':0,'id':'call_fixture_'+model+str(done),'type':'function','function':{'name':'write','arguments':json.dumps({'path':'fixture.txt','content':content})}}]}
                 return 'WORKER_EXTENDED_TRACE' if model=='flash-test' else 'FIXER_EXTENDED_TRACE'
             if model == 'sol-review':
@@ -266,9 +266,10 @@ def scenario(mode='advisory', *, override=False):
             assert author['model']['id'] == 'flash-test' and author['metadata']['relay']['step'] == 'S1'
             assert stats['routes'].count('astra-test') == 2
         assert 'sol-route' not in stats['routes']
-        print('PASS', {'advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
+        print('PASS', {'initial':'direct Plan start','advisory':'advisory success','repair':'blocking repair','check':'mandatory-check gate','decoy':'candidate instruction isolation','final':'fresh integration repair','workflow':'profiles, dual review, resume, staged handoff'}[mode])
 
 if __name__ == '__main__':
+    scenario('initial')
     scenario('advisory')
     scenario('repair')
     scenario('check')

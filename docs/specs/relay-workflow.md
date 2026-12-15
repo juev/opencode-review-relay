@@ -5,6 +5,13 @@ requirements and code. A separate reviewer checks the combined result.
 
 ## Plan and roles
 
+When a session starts in Plan, Relay binds the first user message and takes
+the Git snapshot before the first model response. An explicit switch to Plan
+starts a new snapshot and supersedes any earlier plan. Relay cannot reconstruct
+a missing snapshot on exit. It reports the refusal and starts no worker.
+Both paths require a verified session creation, an unchanged source and an
+explicit **Run relay** reply to the current approval form.
+
 The plan hash covers the task, dependencies, acceptance criteria and optional
 step context. Context contains short research notes, such as symbols, contract
 references or invariants. It cannot supply shell commands. Each step sees its
