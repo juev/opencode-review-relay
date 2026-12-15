@@ -485,11 +485,29 @@ test("Relay registers hidden profiles without widening Build permissions or chan
     assert.equal(profile?.hidden, true, role)
     assert.match(profile.system, new RegExp(role))
     assert.deepEqual(profile.permissions[0], h.profiles.get("build").permissions[0])
-    assert.ok(profile.permissions.some(rule => rule.action === "shell" && rule.effect === "deny"))
+    assert.equal(profile.permissions.some(rule => rule.action === "shell" && rule.effect === "deny"), role === "reviewer")
     assert.equal(profile.permissions.some(rule => rule.action === "edit" && rule.effect === "deny"), role === "reviewer")
   }
   assert.deepEqual([...h.profiles].filter(([, a]) => !a.hidden).map(([id]) => id), ["build", "plan"])
   assert.equal(h.profiles.get("build").permissions.length, 1)
+})
+
+test("the stage hook uses the stored role for custom agents in another plugin instance", async (t) => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  const hook = h.toolHooks[0]
+  for (const role of ["worker", "fixer", "reviewer", undefined]) {
+    h.ctx.session.get = async () => ({
+      location: { directory: h.root }, metadata: { relay: { parentSessionID: "parent", role } },
+    })
+    const call = (tool, input = {}) => hook({ tool, input, sessionID: "remote", agent: "custom" })
+    for (const tool of ["shell", "bash", "execute"]) {
+      if (role === "worker" || role === "fixer") await call(tool)
+      else await assert.rejects(() => call(tool), /can leave or extend the stage/)
+    }
+    await assert.rejects(() => call("cd"), /can leave or extend the stage/)
+    await assert.rejects(() => call("write", { path: "../outside" }), /outside the stage/)
+  }
 })
 
 test("the Plan-only hook appends the shared contract and leaves other agents alone", async (t) => {

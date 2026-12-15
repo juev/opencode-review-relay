@@ -48,7 +48,7 @@ test("patch headers are validated one by one, including moves", async (t) => {
   }
 })
 
-test("tools that change the resolution base or run code are refused", async (t) => {
+test("unidentified roles cannot change the resolution base or run code", async (t) => {
   const { stage } = await fixture(t)
   for (const tool of ["cd", "execute", "shell", "bash"]) {
     assert.match(stageViolation({ tool, input: { path: "inside.txt" } }, stage), /can leave or extend the stage/)
@@ -76,9 +76,9 @@ test("a dangling symlink cannot be used to create an outside file", async (t) =>
   assert.match(stageViolation({ tool: "read", input: { path: "dangling" } }, stage), /outside the stage/)
 })
 
-test("role stage registration is keyed by session and bounded", () => {
-  registerRoleStage("session-a", "/tmp/stage-a")
-  assert.equal(ROLE_STAGES.get("session-a"), "/tmp/stage-a")
-  registerRoleStage("__proto__", "/tmp/stage-proto")
-  assert.equal(ROLE_STAGES.get("__proto__"), "/tmp/stage-proto")
+test("role stage registration keeps the role and root together per session", () => {
+  registerRoleStage("session-a", "/tmp/stage-a", "worker")
+  assert.deepEqual(ROLE_STAGES.get("session-a"), { root: "/tmp/stage-a", role: "worker" })
+  registerRoleStage("__proto__", "/tmp/stage-proto", "reviewer")
+  assert.deepEqual(ROLE_STAGES.get("__proto__"), { root: "/tmp/stage-proto", role: "reviewer" })
 })

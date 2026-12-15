@@ -12,29 +12,29 @@
  * This is a path boundary, not an OS sandbox: it does not stop a compromised
  * process from writing through a descriptor opened earlier, and a symlink
  * swapped between this check and the tool's own resolution is a residual TOCTOU
- * window. Role sessions deny shell and the Code Mode runner so the model cannot
- * create that race itself.
+ * window. Worker and fixer shell commands run with the server user's access.
  */
 
 import { lstatSync, readlinkSync, realpathSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
 
-/** Session id -> stage root. Populated by the adapter before a role request. */
+/** Session id -> stage root and role. Populated before a role request. */
 export const ROLE_STAGES = new Map()
 const MAX_STAGES = 4096
 
 /**
  * @param {string} sessionID
  * @param {string} root
+ * @param {string} role
  */
-export function registerRoleStage(sessionID, root) {
+export function registerRoleStage(sessionID, root, role) {
   if (typeof sessionID !== "string" || !root) return
   if (ROLE_STAGES.size >= MAX_STAGES) {
     const oldest = ROLE_STAGES.keys().next().value
     if (oldest !== undefined) ROLE_STAGES.delete(oldest)
   }
-  ROLE_STAGES.set(sessionID, path.resolve(root))
+  ROLE_STAGES.set(sessionID, { root: path.resolve(root), role })
 }
 
 /** @param {string} sessionID */
@@ -42,8 +42,7 @@ export function forgetRoleStage(sessionID) {
   ROLE_STAGES.delete(sessionID)
 }
 
-/** Tools that either change the resolution base or run arbitrary code. */
-const DENIED_TOOLS = new Set(["cd", "execute", "shell", "bash"])
+const WRITER_TOOLS = new Set(["execute", "shell", "bash"])
 
 const URI = /^[a-z][a-z0-9+.-]*:\/\//i
 
@@ -110,10 +109,13 @@ function pathValue(value) {
  * Collect the paths a tool call will touch.
  * @param {string} tool
  * @param {any} input
+ * @param {string} [role]
  * @returns {{ paths: string[], uris: string[] } | { denied: string } | null}
  */
-export function stageTargets(tool, input) {
-  if (DENIED_TOOLS.has(tool)) return { denied: `tool ${tool} can leave or extend the stage` }
+export function stageTargets(tool, input, role) {
+  if (tool === "cd" || (WRITER_TOOLS.has(tool) && role !== "worker" && role !== "fixer")) {
+    return { denied: `tool ${tool} can leave or extend the stage` }
+  }
   const paths = []
   const uris = []
   const add = (value) => {
@@ -147,11 +149,11 @@ export function stageTargets(tool, input) {
 /**
  * @param {{ tool: string, input: any }} event
  * @param {string} root
- * @param {string} [home]
+ * @param {string} [role]
  * @returns {string | null} a refusal message, or null when the call stays inside
  */
-export function stageViolation(event, root, home = os.homedir()) {
-  const targets = stageTargets(event?.tool, event?.input)
+export function stageViolation(event, root, role) {
+  const targets = stageTargets(event?.tool, event?.input, role)
   if (!targets) return null
   if ("denied" in targets) return targets.denied
   let stageRoot
@@ -163,7 +165,7 @@ export function stageViolation(event, root, home = os.homedir()) {
   for (const value of targets.paths) {
     let resolved
     try {
-      resolved = resolveForStage(value, stageRoot, home)
+      resolved = resolveForStage(value, stageRoot)
     } catch (error) {
       return `cannot resolve ${value}: ${error?.message ?? error}`
     }

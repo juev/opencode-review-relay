@@ -52,10 +52,14 @@ def scenario(mode='advisory', *, override=False):
                 names = tool_names(req)
                 assert 'read' in names, (model, sorted(names))
                 if mode in ('final', 'repair'): assert 'glob' not in names, (model, 'lost Build denial')
-                assert not ({'shell','bash'} & names), (model, sorted(names))
                 if model == 'sol-review':
+                    assert not ({'shell','bash','execute','webfetch','websearch'} & names), (model, sorted(names))
                     assert {'glob','grep'} & names, (model, sorted(names))
                     assert not ({'write','edit','patch','subagent'} & names), (model, sorted(names))
+                elif mode == 'repair':
+                    assert 'shell' not in names, (model, 'lost local shell denial')
+                else:
+                    assert {'shell','execute','webfetch','websearch'} <= names, (model, sorted(names))
             if model == 'astra-test' and 'relay-plan' in history:
                 if 'Relay staged the reviewed changes' in history:
                     return 'PARENT_RESUMED'
@@ -64,6 +68,13 @@ def scenario(mode='advisory', *, override=False):
                 proposal = {'steps': [dict(plan['steps'][0], context='CONTRACT_REFERENCE')]} if workflow else plan
                 return 'Approved plan proposal.\n```relay-plan\n' + json.dumps(proposal) + '\n```'
             if model in ('flash-test','flash-fix'):
+                if mode == 'final':
+                    if 'call_measure' not in history:
+                        return {'tool_calls':[{'index':0,'id':'call_measure','type':'function','function':{
+                            'name':'shell','arguments':json.dumps({'command':'wc -c < fixture.txt'})}}]}
+                    expected = '9' if model == 'flash-test' else '10'
+                    assert any(m.get('tool_call_id') == 'call_measure' and re.search(rf'\b{expected}\b', str(m['content']))
+                               for m in req['messages']), (model, 'stage measurement failed')
                 tool = next((x for x in req.get('tools',[]) if x.get('function',{}).get('name') == 'write'), None)
                 done = stats['writes_count'].get(model, 0)
                 decoy = mode == 'decoy' and model == 'flash-test'
@@ -132,11 +143,12 @@ def scenario(mode='advisory', *, override=False):
             (root/'.git/info/exclude').write_text('opencode.jsonc\n')
             (root/'opencode.jsonc').write_text(json.dumps({'plugins':[plugin]}))
         if mode in ('final', 'repair'):
-            deny = {'action':'glob','resource':'*','effect':'deny'}
+            denials = [{'action':'glob','resource':'*','effect':'deny'}]
             config_dir = global_rules if mode == 'final' else root
             if mode == 'repair':
                 (root/'.git/info/exclude').write_text('opencode.jsonc\n')
-            (config_dir/'opencode.jsonc').write_text(json.dumps({'agents':{'build':{'permissions':[deny]}}}))
+                denials.append({'action':'shell','resource':'*','effect':'deny'})
+            (config_dir/'opencode.jsonc').write_text(json.dumps({'agents':{'build':{'permissions':denials}}}))
         if auto or mode == 'advisory':
             # The advisory project has no detectable tests. Its local entry must override global auto.
             global_plugin = dict(plugin, options=dict(opts, checks='auto'))
@@ -224,8 +236,10 @@ def scenario(mode='advisory', *, override=False):
             assert all(r.get('effect') == 'deny' for r in rules), rules
             assert not any(r.get('action') == '*' for r in rules), rules
             assert any(r.get('action') == 'external_directory' and r.get('effect') == 'deny' for r in rules), rules
-            assert any(r.get('action') == 'shell' and r.get('effect') == 'deny' for r in rules), rules
-            assert any(r.get('action') == 'execute' and r.get('effect') == 'deny' for r in rules), rules
+            denied = {r['action'] for r in rules}
+            for action in ('shell','bash','execute','webfetch','websearch'):
+                expected = role == 'reviewer' or (mode == 'repair' and action == 'shell')
+                assert (action in denied) == expected, (role, action, rules)
             assert any(r.get('action') == 'cd' and r.get('effect') == 'deny' for r in rules), rules
             if child.get('metadata', {}).get('relay', {}).get('role') == 'reviewer':
                 assert any(r.get('action') == 'edit' and r.get('effect') == 'deny' for r in rules), rules
