@@ -31,8 +31,8 @@ def expected_tree(run, base, changes):
         entries[path] = f'100644 blob {oid}'
     return run('git','mktree','--missing',input=''.join(f'{entry}\t{path}\n' for path, entry in entries.items())).stdout.strip()
 
-def scenario(mode='advisory'):
-    assert mode in ('advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final')
+def scenario(mode='advisory', *, override=False):
+    assert mode in ('advisory','repair','check','cancel','stale','oldplan','decoy','dirty','workflow','final','localonly')
     workflow = mode == 'workflow'
     stats = {'review':0, 'writes':set(), 'writes_count':{}, 'routes':[], 'problems':[]}
     def respond(req):
@@ -45,9 +45,13 @@ def scenario(mode='advisory'):
                 if workflow:
                     assert 'CONTRACT_REFERENCE' in history
                     assert ('PROFILE_REVIEW' if model == 'sol-review' else 'PROFILE_AUTHOR') in system_text(req)
+                else:
+                    role = {'flash-test':'worker','flash-fix':'fixer','sol-review':'reviewer'}[model]
+                    assert f'Relay {role}.' in system_text(req), (model, role)
                 assert 'relay: run started' not in history and 'relay: plan ' not in history, 'role context inherited parent status messages'
                 names = tool_names(req)
                 assert 'read' in names, (model, sorted(names))
+                if mode in ('final', 'repair'): assert 'glob' not in names, (model, 'lost Build denial')
                 assert not ({'shell','bash'} & names), (model, sorted(names))
                 if model == 'sol-review':
                     assert {'glob','grep'} & names, (model, sorted(names))
@@ -113,10 +117,26 @@ def scenario(mode='advisory'):
             opts['stepChecks'] = [{'name':'nonempty','command':'test -s fixture.txt'}]
         plugin = {'package':str(PLUGIN),'options':opts}
         auto = mode in ('workflow', 'check')
-        root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,None if auto else plugin)
+        root, env, run = fixture(pathlib.Path(raw),httpd,ROLES,None if auto or mode == 'localonly' else plugin)
         global_rules = pathlib.Path(env['XDG_CONFIG_HOME'])/'opencode'
         global_rules.mkdir(parents=True)
         (global_rules/'AGENTS.md').write_text('GLOBAL_RELAY_RULE\n')
+        if mode == 'localonly':
+            if override:
+                roles['worker']['agent'] = 'build'
+                # A profile with the same public fields does not install Relay's hooks.
+                (global_rules/'opencode.json').write_text(json.dumps({'agents':{'relay-fixer':{
+                    'mode':'primary', 'hidden':True,
+                    'system':'You are the Relay fixer. Resolve the specified blockers without changing the approved scope or acceptance criteria.',
+                }}}))
+            (root/'.git/info/exclude').write_text('opencode.jsonc\n')
+            (root/'opencode.jsonc').write_text(json.dumps({'plugins':[plugin]}))
+        if mode in ('final', 'repair'):
+            deny = {'action':'glob','resource':'*','effect':'deny'}
+            config_dir = global_rules if mode == 'final' else root
+            if mode == 'repair':
+                (root/'.git/info/exclude').write_text('opencode.jsonc\n')
+            (config_dir/'opencode.jsonc').write_text(json.dumps({'agents':{'build':{'permissions':[deny]}}}))
         if auto or mode == 'advisory':
             # The advisory project has no detectable tests. Its local entry must override global auto.
             global_plugin = dict(plugin, options=dict(opts, checks='auto'))
@@ -161,7 +181,7 @@ def scenario(mode='advisory'):
         transcript = json.dumps(data['messages']) + data['statuses']
         assert run('git','symbolic-ref','HEAD').stdout.strip() == branch
         assert run('git','stash','list').stdout == stash_before
-        if mode in ('check','cancel','stale','oldplan','dirty'):
+        if mode in ('check','cancel','stale','oldplan','dirty','localonly'):
             assert run('git','rev-parse','HEAD').stdout.strip() == head_before
             assert run('git','show-ref','--head').stdout == refs_before
             assert (root/'.git/index').read_bytes() == index_bytes
@@ -188,10 +208,18 @@ def scenario(mode='advisory'):
             assert (root/'AGENTS.md').read_bytes() == b'PROJECT_RELAY_RULE\n'
             print('PASS dirty checkout refusal before execution')
             return
+        if mode == 'localonly':
+            assert 'relay: run started' in transcript and 'configure Relay globally' in data['statuses']
+            assert not data['sessions'] and not stats['writes'] and not stats['review']
+            print('PASS ignored-only plugin configuration refused before role dispatch:', 'explicit' if override else 'built-in')
+            return
         assert 'ready' in transcript
         # Child sessions were created with deny-only role profiles; operator rules
         # (agent and policy) are still the base. Read the live sessions back.
         for child in data['sessions']:
+            role = child['metadata']['relay']['role']
+            expected_agent = roles[role].get('agent', 'relay-' + role)
+            assert child['agent'] == expected_agent, (role, child['agent'])
             rules = child.get('permissions') or []
             assert all(r.get('effect') == 'deny' for r in rules), rules
             assert not any(r.get('action') == '*' for r in rules), rules
@@ -251,3 +279,5 @@ if __name__ == '__main__':
     scenario('dirty')
     scenario('final')
     scenario('workflow')
+    scenario('localonly')
+    scenario('localonly', override=True)

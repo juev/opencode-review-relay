@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import os from "node:os"
 import path from "node:path"
 
+import { ACTIVE_LOCATIONS } from "../src/adapter/opencode.js"
 import {
   DENY_ALL_PERMISSIONS,
   PLAN_AGENT,
@@ -171,7 +172,27 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
   let switches = 0
   let interruptStaysBusy = Number(sessionInfo.interruptStaysBusy ?? 0)
 
+  const profiles = new Map([
+    ["build", { permissions: [{ action: "read", resource: "private", effect: "deny" }] }],
+    ["plan", {}],
+  ])
   const ctx = {
+    agent: {
+      list: async () => ({ data: [...profiles.keys()].map(id => ({ id })) }),
+      async transform(apply) {
+        const added = []
+        apply({
+          get: (id) => profiles.get(id),
+          update(id, update) {
+            const profile = profiles.get(id) ?? { permissions: [] }
+            update(profile)
+            added.push(id)
+            profiles.set(id, profile)
+          },
+        })
+        return { dispose() { for (const id of added) profiles.delete(id) } }
+      },
+    },
     location: { directory: root, project: { id: "project", directory: root } },
     options: rawOptions,
     ...(omitToolHook
@@ -378,6 +399,7 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     root,
     baseline,
     ctx,
+    profiles,
     channel,
     hooks,
     toolHooks,
@@ -403,6 +425,72 @@ async function harness(t, { options: rawOptions = options, result = relayResult(
     cleanup,
   }
 }
+
+test("Relay waits for configured agents and leaves a conflicting user profile alone", async (t) => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  assert.equal(h.profiles.has("relay-worker"), false)
+  const user = { system: "My own agent", hidden: false }
+  h.profiles.set("relay-worker", user)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-reviewer"), "profile registration")
+  assert.deepEqual(h.profiles.get("relay-worker"), { system: "My own agent", hidden: false })
+})
+
+test("a disposed Relay instance no longer authorizes work in its location", async (t) => {
+  const h = await harness(t)
+  const directory = h.ctx.location.directory
+  try {
+    h.channel.push({ type: "plugin.updated" })
+    await waitFor(() => ACTIVE_LOCATIONS.has(directory), "registered hooks")
+  } finally {
+    await h.cleanup()
+  }
+  assert.equal(ACTIVE_LOCATIONS.has(directory), false)
+})
+
+test("a later plugin update refreshes the inherited permissions", async (t) => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "profile registration")
+  const deny = { action: "glob", resource: "*", effect: "deny" }
+  h.profiles.get("build").permissions.push(deny)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.get("relay-worker")?.permissions.includes(deny), "refreshed Build rule")
+})
+
+test("hidden profiles inherit the configured default's ordered permissions, including exceptions", async (t) => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  const permissions = [
+    { action: "edit", resource: "*", effect: "deny" },
+    { action: "edit", resource: "fixture.txt", effect: "allow" },
+    { action: "read", resource: "private", effect: "ask" },
+  ]
+  h.profiles.set("custom", { permissions })
+  h.ctx.agent.list = async () => ({ data: [{ id: "custom" }, { id: "build" }] })
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "profile registration")
+  assert.deepEqual(h.profiles.get("relay-worker").permissions.slice(0, permissions.length), permissions)
+})
+
+test("Relay registers hidden profiles without widening Build permissions or changing the switcher", async (t) => {
+  const h = await harness(t)
+  t.after(h.cleanup)
+  h.channel.push({ type: "plugin.updated" })
+  await waitFor(() => h.profiles.has("relay-worker"), "profile registration")
+  for (const role of ["worker", "reviewer", "fixer"]) {
+    const profile = h.profiles.get(`relay-${role}`)
+    assert.equal(profile?.hidden, true, role)
+    assert.match(profile.system, new RegExp(role))
+    assert.deepEqual(profile.permissions[0], h.profiles.get("build").permissions[0])
+    assert.ok(profile.permissions.some(rule => rule.action === "shell" && rule.effect === "deny"))
+    assert.equal(profile.permissions.some(rule => rule.action === "edit" && rule.effect === "deny"), role === "reviewer")
+  }
+  assert.deepEqual([...h.profiles].filter(([, a]) => !a.hidden).map(([id]) => id), ["build", "plan"])
+  assert.equal(h.profiles.get("build").permissions.length, 1)
+})
 
 test("the Plan-only hook appends the shared contract and leaves other agents alone", async (t) => {
   const h = await harness(t)

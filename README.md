@@ -6,7 +6,7 @@ Run an approved OpenCode plan in isolated Git worktrees. Relay reviews each step
 
 Requires OpenCode **2.5.1**, Node.js **22.19+**, Git **2.43+**, and `python3`. Automatic apply supports Linux x86-64 or arm64 on ext-family filesystems and Apple Silicon macOS on local, writable APFS with ownership enabled.
 
-Add the npm package to `opencode.jsonc`:
+Add the npm package to `~/.config/opencode/opencode.jsonc` or a tracked project `opencode.jsonc`. An ignored project file alone cannot load Relay in isolated worktrees:
 
 ```jsonc
 {
@@ -46,7 +46,11 @@ Relay now leaves HEAD unchanged. Build can commit or publish according to your i
 
 ## Roles and plans
 
-Set `agent` on the worker, fixer or reviewer to select an OpenCode profile. Define profiles with `mode: all` in `~/.config/opencode/agents/` so isolated sessions can select them. Roles keep their configured models and Relay restrictions. Reviewers must return Relay JSON. See the [workflow contract](docs/specs/relay-workflow.md) for approval rules.
+Relay supplies hidden `relay-worker`, `relay-reviewer` and `relay-fixer` profiles. Configure models in `roles` above. No agent files are required. With stock OpenCode, cycling agents still switches only between Build and Plan. The first step repair stays with its author; a fresh repair uses `relay-fixer` and defaults to the worker model.
+
+To use your own profile, set `agent` on the role. If you omit `fixer`, it also inherits an explicit worker profile. Overrides must be available in every worktree. Relay does not change their visibility or relax its tool limits. Reviewers must return Relay JSON.
+
+To migrate, remove the `agent` overrides and retire any redundant profile files from `~/.config/opencode/agents/`. Keep profiles with custom rules if you still need them; add `hidden: true` to their front matter to hide them from the switcher. Rename conflicting profiles or select them explicitly. Built-ins inherit the default agent’s permissions. Relay carries missing local denials into the session and stops if it cannot reconcile the two rule sets without granting access. See the [workflow contract](docs/specs/relay-workflow.md) for approval rules.
 
 Use `dependsOn: []` for independent steps that write different files. Omitting the field makes the step depend on the previous one. Include verified symbols or invariants in each step's optional `context` string (800 characters). Relay passes up to 2,400 characters of the step's notes and its direct dependencies' notes to the step.
 

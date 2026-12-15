@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import os from "node:os"
 
-import { REVIEWER_PERMISSIONS, WRITER_PERMISSIONS, createOpencodeHost, extractFinalAssistant } from "../src/adapter/opencode.js"
+import { ACTIVE_LOCATIONS, REVIEWER_PERMISSIONS, WRITER_PERMISSIONS, createOpencodeHost, extractFinalAssistant, registerRoleAgents } from "../src/adapter/opencode.js"
 import { parseConfig } from "../src/config.js"
 
 const options = {
@@ -16,6 +16,9 @@ const options = {
 
 const step = { id: "S1", title: "Do it", scope: "src/x.js", acceptance: ["works"] }
 
+test.beforeEach(() => { ACTIVE_LOCATIONS.set(os.tmpdir(), {}) })
+test.afterEach(() => { ACTIVE_LOCATIONS.delete(os.tmpdir()) })
+
 function fakeCtx() {
   const created = []
   const prompts = []
@@ -25,7 +28,17 @@ function fakeCtx() {
   const sessions = new Map()
   let seq = 0
 
+  const agents = [{ id: "build", permissions: [] }]
+  registerRoleAgents({
+    get: (id) => agents.find(a => a.id === id),
+    update(id, update) {
+      const agent = { id }
+      update(agent)
+      agents.push(agent)
+    },
+  }, "build")
   const ctx = {
+    agent: { list: async () => ({ data: agents }) },
     location: { directory: os.tmpdir() },
     session: {
       instructions: {
@@ -40,7 +53,10 @@ function fakeCtx() {
         const id = `ses_${seq}`
         sessions.set(id, { input, promptID: null })
         created.push({ id, ...input })
-        return { id }
+        return { id, agent: input.agent }
+      },
+      async get({ sessionID }) {
+        return { id: sessionID, ...sessions.get(sessionID).input }
       },
       async prompt(input) {
         prompts.push(input)
@@ -104,7 +120,70 @@ test("role sessions use their models and the real checkout directory, never a pa
     assert.equal(session.metadata.relay.parentSessionID, "parent")
   }
 
-  assert.equal(fake.created.length, 3)
+  assert.deepEqual(fake.created.map((s) => s.agent), ["relay-worker", "relay-fixer", "relay-reviewer"])
+})
+
+test("session limits do not repeat a broad default denial after its allow exception", async () => {
+  const fake = fakeCtx()
+  const { data } = await fake.ctx.agent.list()
+  const rules = [
+    { action: "edit", resource: "*", effect: "deny" },
+    { action: "edit", resource: "fixture.txt", effect: "allow" },
+  ]
+  for (const agent of data) agent.permissions.unshift(...rules)
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  await host.work({ kind: "step", step, plan: { task: "t", steps: [step] } })
+  assert.deepEqual(fake.created[0].permissions, WRITER_PERMISSIONS)
+})
+
+test("a new worktree can report an empty agent list while its plugin loads", async () => {
+  const fake = fakeCtx()
+  const list = fake.ctx.agent.list
+  let calls = 0
+  fake.ctx.agent.list = async () => ++calls === 1 ? { data: [] } : list()
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  await host.work({ kind: "step", step, plan: { task: "t", steps: [step] } })
+  assert.equal(fake.prompts.length, 1)
+})
+
+test("a change of default cannot silently drop new restrictions", async () => {
+  const fake = fakeCtx()
+  const { data } = await fake.ctx.agent.list()
+  data.unshift({ id: "restricted", permissions: [{ action: "read", resource: "private", effect: "deny" }] })
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  await assert.rejects(host.work({ kind: "step", step, plan: { task: "t", steps: [step] } }), { code: "agent_mismatch" })
+  assert.equal(fake.prompts.length, 0)
+})
+
+test("the first repair verifies the worker profile again, not the fresh fixer", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  const input = { step, plan: { task: "t", steps: [step] }, candidateTree: "tree", findings: [] }
+  await host.work({ ...input, kind: "step" })
+  const { data } = await fake.ctx.agent.list()
+  data.find((a) => a.id === "relay-worker").hidden = false
+  await assert.rejects(host.work({ ...input, kind: "fix" }), { code: "agent_mismatch" })
+  assert.equal(fake.prompts.length, 1)
+})
+
+test("a new local denial cannot be dropped when resuming the author session", async () => {
+  const fake = fakeCtx()
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  const input = { step, plan: { task: "t", steps: [step] }, candidateTree: "tree", findings: [] }
+  await host.work({ ...input, kind: "step" })
+  const list = fake.ctx.agent.list
+  const permissions = [{ action: "glob", resource: "*", effect: "deny" }]
+  fake.ctx.agent.list = async ({ location }) => location ? list() : { data: [{ id: "build", permissions }] }
+  await assert.rejects(host.work({ ...input, kind: "fix" }), { code: "agent_mismatch" })
+  assert.equal(fake.prompts.length, 1)
+})
+
+test("a conflicting profile in the stage cannot silently replace a built-in", async () => {
+  const fake = fakeCtx()
+  fake.ctx.agent = { list: async () => ({ data: [{ id: "relay-worker", hidden: true, system: "unrelated" }] }) }
+  const host = createOpencodeHost({ ctx: fake.ctx, config: parseConfig(options), parentSessionID: "parent", repoRoot: os.tmpdir() })
+  await assert.rejects(host.work({ kind: "step", step, plan: { task: "t", steps: [step] } }), { code: "agent_mismatch" })
+  assert.equal(fake.prompts.length, 0)
 })
 
 test("only the first step repair reuses its author; later and final fixes use fresh sessions", async () => {

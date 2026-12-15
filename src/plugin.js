@@ -10,7 +10,7 @@
  * locked down while the form is open and for the duration of the relay.
  */
 
-import { createOpencodeHost } from "./adapter/opencode.js"
+import { ACTIVE_LOCATIONS, createOpencodeHost, registerRoleAgents } from "./adapter/opencode.js"
 import {
   captureRequestPolicy,
   carriesCapturedRules,
@@ -573,6 +573,13 @@ export function createDefinition(dependencies = {}) {
     async setup(ctx) {
       let config = null
       let configError = null
+      let agents
+      const unregisterAgents = async () => {
+        if (!agents) return
+        if (ACTIVE_LOCATIONS.get(ctx.location.directory) === agents) ACTIVE_LOCATIONS.delete(ctx.location.directory)
+        await agents.dispose()
+        agents = undefined
+      }
       try {
         config = parseConfig(ctx.options)
       } catch (error) {
@@ -1729,6 +1736,17 @@ export function createDefinition(dependencies = {}) {
       /** @param {any} event */
       const handleEvent = async (event) => {
         switch (event?.type) {
+          case "plugin.updated":
+            // The host loads configured agents after external plugins, including Relay.
+            if (!configError) {
+              await unregisterAgents()
+              // OpenCode lists the effective default first. Keep its rule order, including exceptions.
+              const { data } = await ctx.agent.list({})
+              const defaultID = data[0]?.id
+              agents = await ctx.agent.transform((editor) => registerRoleAgents(editor, defaultID))
+              if (hookRegistration && toolHookRegistration) ACTIVE_LOCATIONS.set(ctx.location.directory, agents)
+            }
+            return
           case "session.created":
             return await handleSessionCreated(event)
           case "session.forked":
@@ -1917,6 +1935,7 @@ export function createDefinition(dependencies = {}) {
       } else {
         subscription = ctx.event.subscribe({
           types: [
+            "plugin.updated",
             "session.created",
             "session.forked",
             "session.agent.selected",
@@ -1944,6 +1963,7 @@ export function createDefinition(dependencies = {}) {
         disposed = true
         abort.abort()
         await chain.catch(() => {})
+        await unregisterAgents()
         if (hookRegistration) {
           try {
             await hookRegistration.dispose()
