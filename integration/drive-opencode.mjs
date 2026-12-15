@@ -108,11 +108,12 @@ if (mode === 'dirty') {
   if (mode === 'reload') {
     await client.session.prompt({ sessionID, text: 'Revise the plan.' }, call);
     await client.experimental.session.wait({ sessionID }, call);
-    Object.assign(request, runRequest(sessionID, (await messages()).reverse()));
+    const revised = runRequest(sessionID, (await messages()).reverse());
+    if (revised.messageID === request.messageID || !(await run()).error) throw new Error('Expected stale approval refusal');
+    Object.assign(request, revised);
   }
   const refusal = {
     gap: /session changed after the saved Plan/,
-    reload: /snapshot|history/,
     stale: /source_changed|source changed|dirty|clean Git|changed since/i,
     oldplan: /final relay-plan|transcript changed/,
     compact: /compaction checkpoint/,

@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { canonicalJson, extractJson } from "../src/core/json.js"
 import { parsePlan, pendingRecord, planHash, verifyPending } from "../src/core/plan.js"
 import { hidePlanBlock } from "../src/plan-block.js"
+import { planStatus } from "../src/run-command.js"
 
 const task = "Add a --json flag to the CLI"
 
@@ -40,6 +41,29 @@ test("ordinary JSON and malformed plan examples stay visible", () => {
   for (const raw of ["```json\n" + plannerOutput() + "\n```", "```relay-plan\nbad\n```", '```relay-plan\n{"steps":[]}\n```']) {
     assert.equal(hidePlanBlock({ raw, closed: true }, { conceal: true }), false)
   }
+})
+
+test("the Relay hint follows the current answer and waits for both completion and idle", () => {
+  const info = { id: "session", agent: "plan" }
+  const part = { type: "text", text: "Описание\n```relay-plan\n{\"steps\":[" }
+  const answer = { id: "a", type: "assistant", agent: "plan", content: [part] }
+  const messages = [{ type: "user", text: task }, answer]
+  const hint = status => planStatus(info, status, messages)
+  assert.equal(hint("running"), "Формирую план Relay…")
+  assert.equal(hint("idle"), undefined)
+  part.text = "Описание\n```relay-plan\n" + plannerOutput() + "\n```"
+  assert.equal(hint("idle"), undefined)
+  Object.assign(answer, { finish: "stop", time: { completed: 42 } })
+  assert.equal(hint("running"), "Формирую план Relay…")
+  assert.match(hint("idle"), /\/relay-run/)
+  for (const change of [{ agent: "build" }, { parentID: "parent" }, { fork: {} }, { revert: {} }]) {
+    assert.equal(planStatus({ ...info, ...change }, "idle", messages), undefined)
+  }
+  for (const next of [{ type: "user" }, { type: "agent-switched" }, { ...answer, error: "cancelled" }]) {
+    assert.equal(planStatus(info, "idle", [...messages, next]), undefined)
+  }
+  part.text = "```relay-plan\nbad\n```"
+  assert.equal(hint("idle"), undefined)
 })
 
 test("canonicalJson sorts keys and drops undefined", () => {

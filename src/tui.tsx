@@ -3,7 +3,7 @@ import { BoxRenderable } from "@opentui/core"
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { hidePlanBlock } from "./plan-block.js"
 import { activeRoles, relayParent, syncRole } from "./progress.js"
-import { relayRpc, runRequest } from "./run-command.js"
+import { planStatus, relayRpc, runRequest } from "./run-command.js"
 
 export default Plugin.define({
   id: "review-relay",
@@ -42,6 +42,11 @@ export default Plugin.define({
         const roles = createMemo((previous) => activeRoles(data.session, input.sessionID, data.job, previous), [])
         const open = (sessionID: string) => ui.router.navigate({ type: "session", sessionID })
         const parent = createMemo(() => relayParent(data.session.get(input.sessionID)))
+        const plan = createMemo(() => {
+          const id = input.sessionID
+          const info = data.session.get(id)
+          if (info?.agent === "plan") return planStatus(info, data.session.status(id), data.session.message.list(id))
+        })
         const draft = createMemo(() => {
           const id = input.sessionID
           const pending = data.session.pending.list(id).findLast(m =>
@@ -120,7 +125,11 @@ export default Plugin.define({
           }],
         }))
         return (
-          <Show when={parent()} keyed>
+          <Show when={parent()} keyed fallback={
+            <Show when={plan()}>
+              <text flexShrink={0} paddingLeft={1} fg={theme.text.base}>{plan()}</text>
+            </Show>
+          }>
             {id => (
               <box flexShrink={0} paddingLeft={1} onMouseUp={() => open(id)}>
                 <text fg={theme.text.base}>← Back to Relay</text>

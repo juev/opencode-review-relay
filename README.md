@@ -27,8 +27,8 @@ Replace the sample model IDs. Set `checks` to a non-empty list of commands or `"
 
 ## Run a plan
 
-1. Start a fresh OpenCode session in a clean Git checkout on a branch with an existing commit. Start directly in **Plan** or switch to **Plan** before the first prompt. Keep the session in that directory.
-2. Discuss the plan and ask for a final proposal. While still in **Plan**, enter `/relay-run` in the terminal. This approves the latest completed proposal. Relay verifies it, selects Build and blocks Build’s tools during the run.
+1. Open a new or existing OpenCode session in a clean Git checkout on a branch with an existing commit. Select **Plan** and keep the session in that directory.
+2. Discuss the plan and ask for a final proposal. The terminal shows a progress message while the model writes the hidden steps. Wait for the `/relay-run` hint above the prompt, then enter that command in **Plan** to approve the latest proposal. Relay verifies it, selects Build and blocks Build’s tools during the run.
 3. Relay sends each step directly to its worker. Two independent read-only sessions review requirements and code in parallel. The first repair goes back to the author. Subsequent repairs and integration fixes use fresh sessions. Each repair triggers another review. Each step and the final integration review get their own `maxFixRounds` allowance (default: 3). Set it to `0` to stop at the first blocker.
 4. After the combined checks and integration review pass, Relay stages the result with `git merge --squash` and resumes the idle Build session. Build follows your project rules for delivery. If the session changed or is busy, inspect `git diff --cached` and continue manually.
 
@@ -50,7 +50,7 @@ Relay sends each reviewer the full Git diff and changed file list in one prompt.
 
 After a plugin reload, use `/relay-run` without sending another message. Relay can recover a completed plan if the checkout, plan and instructions still match and no other session event intervened.
 
-If Relay cannot verify the snapshot or the session’s original directory, the terminal shows the reason. Start a fresh session in Plan in the intended checkout and submit the task again. Relay never copies the conversation to another session.
+If the snapshot is missing, ask Plan to refresh the proposal in the same session. Relay takes a new snapshot before the model answers. If the session moved or OpenCode compacted its history, start a new session in the intended checkout.
 
 ## Watch a run in the terminal
 
