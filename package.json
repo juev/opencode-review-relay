@@ -1,12 +1,11 @@
 {
   "name": "opencode-review-relay",
-  "version": "0.9.1",
-  "description": "Run an approved OpenCode plan in Git worktrees and apply it after independent review and checks.",
+  "version": "0.10.0",
+  "description": "Plan an RFC and coordinate native OpenCode subagents for implementation and independent review.",
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.js",
-    "./tui": "./src/tui.tsx"
+    ".": "./src/index.js"
   },
   "files": [
     "src",

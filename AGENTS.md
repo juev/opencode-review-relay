@@ -1,8 +1,7 @@
 # Developing OpenCode Review Relay
 
-The maintainers agreed on the following **target architecture for 0.10.0**.
-The [README](README.md) and [workflow specification](docs/specs/relay-workflow.md)
-describe the 0.9.1 implementation. Update them as the new behavior ships.
+Keep the [README](README.md) and [workflow specification](docs/specs/relay-workflow.md)
+in sync with changes to the native RFC workflow introduced in 0.10.0.
 The Git rules below describe what Relay does during an approved run. They do
 not authorize agents working on this repository to commit or rewrite history.
 
@@ -31,8 +30,8 @@ need no local skill installation.
 
 - `relay-orchestrator` breaks the plan into steps, identifies dependencies,
   and assigns work to native OpenCode subagents. Use OpenCode's subagent
-  picker for monitoring, navigation, and interruption. Remove the custom TUI,
-  `/relay`, `/relay-run`, and Relay keybindings.
+  picker for monitoring, navigation, and interruption. Do not duplicate it
+  with a custom TUI, `/relay`, `/relay-run`, or Relay keybindings.
 - Workers and fixers share the current checkout. Run steps in parallel only
   when they are independent and their writes cannot overlap. Account for
   shared files and generated output. When in doubt, run them sequentially.
