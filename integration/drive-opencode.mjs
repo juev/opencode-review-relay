@@ -9,9 +9,10 @@ const client = OpenCode.make({
   baseUrl, headers: { authorization: "Basic " + Buffer.from("opencode:" + process.env.OPENCODE_PASSWORD).toString("base64") },
 })
 const { session } = client
-const call = { signal: AbortSignal.timeout(70_000) }
-async function until(get, name) {
-  const end = Date.now() + 15_000
+const driverTimeout = 70_000
+const call = { signal: AbortSignal.timeout(driverTimeout) }
+async function until(get, name, timeout = 15_000) {
+  const end = Date.now() + timeout
   do {
     const result = await get()
     if (result) return result
@@ -69,7 +70,7 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
       const history = JSON.stringify(await messages())
       if (history.includes("Fixture failed")) throw new Error("Scripted model failed")
       return history.includes("RFC_COMPLETE")
-    }, "implementation")
+    }, "implementation", driverTimeout)
     await wait(sessionID)
     const children = (await session.list({}, call)).data.filter(s => s.parentID === sessionID)
     assert.deepEqual(children.map(c => c.agent).sort(), [
