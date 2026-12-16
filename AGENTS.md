@@ -1,0 +1,73 @@
+# Developing OpenCode Review Relay
+
+Keep the [README](README.md) and [workflow specification](docs/specs/relay-workflow.md)
+in sync with changes to the native RFC workflow introduced in 0.10.0.
+The Git rules below describe what Relay does during an approved run. They do
+not authorize agents working on this repository to commit or rewrite history.
+
+Use native OpenCode features for sessions, permissions, and navigation. Keep
+agent decisions in skills and use JavaScript for OpenCode integration and
+runtime limits. Bundle the three Relay skills in the npm package so users
+need no local skill installation.
+
+## Planning and approval
+
+- `/rfc` is the only entry point. Switch the current session to the built-in
+  Plan agent and attach `relay-grill-me`. Leave ordinary Plan and Build
+  sessions alone.
+- Plan follows the project's instructions, investigates the code, and asks
+  one unresolved question at a time. Present a Markdown plan with acceptance
+  criteria and verification steps. Do not generate a hidden JSON plan.
+- Ask for approval once, using OpenCode's `question` tool. Offer to implement,
+  continue the discussion, or cancel. Accept an explicit free-text approval
+  of the final plan. An interview answer, a request for changes, or a manual
+  agent switch must never start execution.
+- On approval, switch the same session to Build and pass the approved plan
+  to the LLM orchestrator. Use Build's model unless `roles.orchestrator`
+  overrides it.
+
+## Execution and review
+
+- `relay-orchestrator` breaks the plan into steps, identifies dependencies,
+  and assigns work to native OpenCode subagents. Use OpenCode's subagent
+  picker for monitoring, navigation, and interruption. Do not duplicate it
+  with a custom TUI, `/relay`, `/relay-run`, or Relay keybindings.
+- Workers and fixers share the current checkout. Run steps in parallel only
+  when they are independent and their writes cannot overlap. Account for
+  shared files and generated output. When in doubt, run them sequentially.
+- The orchestrator checks each step against the approved plan and runs the
+  checks required by the project. Follow project instructions rather than
+  inferring mandatory commands from files at the repository root.
+- Use an independent, read-only reviewer with `relay-code-review` after each
+  step and for the combined result. Report only proven S1 (Blocker) and S2
+  (Critical) defects introduced by the work. Cite `file:line` and describe
+  a concrete failure scenario.
+- The orchestrator interprets the Markdown verdict. For `REQUEST CHANGES`,
+  send findings to the author or a fixer, then request a fresh review.
+  For `INCOMPLETE`, obtain the missing evidence before proceeding. `APPROVE`
+  does not replace checking the plan's acceptance criteria.
+- Default `maxFixRounds` to 5 per step and separately for integration review.
+  If blockers remain after the last round, stop and preserve the work.
+  Explain what failed, what was tried, why it did not resolve the problem,
+  and which issues remain open.
+
+## Git and delivery
+
+Allow existing local edits. Do not require a clean checkout, pin a Git
+revision during planning, or create worktrees. Identify existing changes
+before dispatch so reviews and commits cover only the work for this run.
+
+Only the orchestrator writes to Git during execution. After a step passes
+its checks and review, commit it separately so regressions can be traced
+to that step. Wait for parallel workers to finish, then commit each step
+in sequence. Preserve unrelated edits and staged changes, including those
+in files a worker touched.
+
+Keep the step commits until all steps, project checks, and integration
+review pass. Only then automatically squash this run's commits into one.
+If the run's changes or commits cannot be isolated, stop and explain the
+conflict. Return control to Build for delivery under the project's rules.
+
+## Releases
+
+Keep releases on `0.x`. Bump the minor version for breaking changes.

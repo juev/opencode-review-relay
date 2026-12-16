@@ -1,34 +1,20 @@
 {
-  // Copy the relevant parts into your opencode.jsonc.
-  // The relay only supports a Plan started in a fresh session opened in the
-  // intended directory, before any other prompt. The native cd tool (enabled by
-  // experimental.machines) is refused during Plan, and a working-directory
-  // change invalidates the handoff instead of being replayed.
   "$schema": "https://opencode.ai/config.json",
-  // OpenCode's selected model handles native planning.
-  "model": "astra/astra-reasoner",
   "plugins": [
     {
       "package": "opencode-review-relay",
       "options": {
+        // All roles are optional. Replace these examples with installed model IDs.
         "roles": {
-          // Hidden Relay profiles are built in. Set "agent" only to use a custom profile.
-          "worker": { "provider": "flash", "model": "flash-2" },
-          // Optional. Defaults to the worker model and any explicit worker agent.
-          "fixer": { "provider": "flash", "model": "flash-2-fix" },
-          "reviewer": { "provider": "sol", "model": "sol-1" }
+          // Omit to use the current Build session model.
+          "orchestrator": { "provider": "routing", "model": "reasoner" },
+          "worker": { "provider": "coding", "model": "flash" },
+          // Omit to reuse the worker profile.
+          "fixer": { "provider": "coding", "model": "flash" },
+          "reviewer": { "provider": "reviewing", "model": "sol" }
         },
-        "prepare": [{ "name": "dependencies", "command": "npm ci" }],
-        // "generate": [{ "name": "generate", "command": "npm run generate" }],
-        // "stepChecks": [{ "name": "lint", "kind": "lint", "command": "npm run lint" }],
-        // "checkLog": "/absolute/path/to/check-log.mjs",
-        // For global use, omit the npm prepare step and replace the list below with "auto".
-        "checks": [{ "name": "unit", "kind": "test", "command": "npm test", "timeoutMs": 600000 }],
-        "maxFixRounds": 3,
-        "maxSteps": 12,
         "maxParallel": 2,
-        "sessionTimeoutMs": 1800000,
-        "keepSessions": true
+        "maxFixRounds": 5
       }
     }
   ]
