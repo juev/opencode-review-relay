@@ -14,6 +14,37 @@ message, another tool call or a manual agent switch invalidates the pending
 approval. The handoff consumes the decision once the Plan execution succeeds.
 Relay sends the proposal to Build in the same session.
 
+## Checkout selection
+
+Plan checks project instructions and the current checkout. If the project
+requires a new worktree, the first nonblank line of the proposal must have
+this form, followed by a blank line before the rest of the proposal:
+
+```text
+Relay worktree: `macos/chat-corrections` from `origin/main`
+```
+
+The first value names a new branch. The second names a starting ref that
+resolves locally in the source checkout. Both require single backticks so
+Markdown displays their literal names. Use ASCII letters, digits, `_`, `-`,
+`.` and `/` in valid Git names. Relay rejects malformed or repeated headers.
+Without a header, execution stays in the current checkout.
+
+After approval, Relay resolves the base, asks OpenCode to create a worktree
+and checks its Git root, shared Git directory, commit and branch. Relay moves
+the same session and waits up to ten seconds for the move and the target
+plugin. The target checks the project and directory before resuming Build.
+Only that checkout records the baseline at `relay_git start`. Repeated move
+events cannot launch the proposal again.
+
+A failed transfer, unexpected move or `stop` ends the run. Relay reports the
+cause and any known worktree path. The rest of the turn has no tools; the
+next delivered user prompt restores ordinary tools. A reload or a manual
+move cannot recover approval from history. OpenCode may still apply a queued
+move after cancellation. Relay interrupts that turn and reports the target.
+The first manual move to the same target can trigger the same guard if
+OpenCode never delivered the cancelled move.
+
 ## Orchestration
 
 Build uses `relay-orchestrator`. It decides how to split the work, when to
@@ -55,7 +86,12 @@ Only the active Build orchestrator can call `relay_git`. It uses these actions:
    verification and integration review.
 5. After successful verification, `finish` replaces multiple step commits
    with one commit with the same tree and original parent. The ref update
-   requires the expected tip. A single commit needs no rewrite.
+   requires the expected tip. A single commit needs no rewrite. Only a
+   successful `finish` returns the SHA and delivery instructions to ordinary
+   Build. The orchestrator sets `localOnly: true` on `finish` for a local-only
+   request. Build then reports the result without pushing or publishing.
+   Otherwise Build follows project rules and the user's instructions. RFC
+   approval alone does not authorize publication.
 6. On failure, `stop` leaves the work in place. Report the reason, attempted
    repairs and remaining issues. The default budget allows five repairs for
    each step and five for integration. Reusing an existing step ID for more

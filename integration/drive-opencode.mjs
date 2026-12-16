@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { pathToFileURL } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -38,6 +39,14 @@ for (const id of ["relay-grill-me", "relay-code-review", "relay-orchestrator"]) 
 const create = async agent => (await session.create({ location, agent, title: "Test RFC" }, call)).id
 const wait = sessionID => client.experimental.session.wait({ sessionID }, call)
 const agent = async sessionID => (await session.get({ sessionID }, call)).agent
+function worktrees() {
+  const listing = execFileSync("git", ["worktree", "list", "--porcelain", "-z"], { cwd: directory, encoding: "utf8" })
+  return listing.split("\0").filter(line => line.startsWith("worktree ")).map(line => line.slice(9))
+}
+async function assertInPlace(sessionID) {
+  assert.equal((await session.get({ sessionID }, call)).location.directory, directory)
+  assert.deepEqual(worktrees(), [directory])
+}
 const ordinary = await create("plan")
 await session.prompt({ sessionID: ordinary, text: "Ordinary planning" }, call)
 await wait(ordinary)
@@ -47,37 +56,48 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
   const sessionID = await create("build")
   const messages = async () => (await client.message.list({ sessionID, limit: 80 }, call)).data
   try {
-    await session.command({ sessionID, name: "rfc", text: "Fix both outputs" }, call)
+    const text = mode === "local-only" ? "Fix both outputs. Только локально." : "Fix both outputs"
+    await session.command({ sessionID, name: "rfc", text }, call)
     const form = await until(async () => (await session.form.list({ sessionID }, call))[0], "approval")
     assert.equal(form.fields[0].title, "RFC approval")
     assert.equal(await agent(sessionID), "plan")
+    await assertInPlace(sessionID)
     await session.form.reply({ sessionID, formID: form.id, answer: { q0: answer } }, call)
     await wait(sessionID)
-    if (mode === "default") {
-      await until(async () => JSON.stringify(await messages()).includes("STOPPED_WITH_CAUSE"), "free-text decision")
-      await wait(sessionID)
-      assert.equal(await agent(sessionID), "build")
-      continue
-    }
-    if (answer !== "Implement") {
+    if (answer === "Cancel" || answer === "Discuss") {
       assert.equal(await agent(sessionID), "plan")
+      assert(!JSON.stringify(await messages()).includes("Relay finished."))
+      await assertInPlace(sessionID)
       await session.switchAgent({ sessionID, agent: "build" }, call)
       await session.prompt({ sessionID, text: "Ordinary Build" }, call)
       await wait(sessionID)
+      await assertInPlace(sessionID)
       continue
     }
+    const report = mode === "default" ? "STOPPED_WITH_CAUSE" : "RFC_COMPLETE"
     await until(async () => {
       const history = JSON.stringify(await messages())
       if (history.includes("Fixture failed")) throw new Error("Scripted model failed")
-      return history.includes("RFC_COMPLETE")
-    }, "implementation", driverTimeout)
+      return history.includes(report)
+    }, report, driverTimeout)
     await wait(sessionID)
+    const result = await session.get({ sessionID }, call)
+    assert.equal(result.id, sessionID)
+    assert.equal(result.agent, "build")
+    const tools = (await messages()).filter(m => m.type === "assistant").flatMap(m => m.content.filter(p => p.type === "tool"))
+    assert.equal(tools.filter(p => p.name === "question").length, 1)
+    if (mode === "worktree") {
+      assert.notEqual(result.location.directory, directory)
+      assert.deepEqual(worktrees(), [directory, result.location.directory])
+    } else {
+      await assertInPlace(sessionID)
+    }
     const children = (await session.list({}, call)).data.filter(s => s.parentID === sessionID)
-    assert.deepEqual(children.map(c => c.agent).sort(), [
+    assert.deepEqual(children.map(c => c.agent).sort(), mode === "default" ? [] : [
       "relay-fixer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-worker", "relay-worker",
     ])
-    assert.equal(await agent(sessionID), "build")
-    assert.equal((await session.get({ sessionID }, call)).model?.id, "plan-test")
+    for (const child of children) assert.equal(child.location.directory, result.location.directory)
+    if (mode !== "default") assert.equal(result.model?.id, "plan-test")
     await session.prompt({ sessionID, text: "Ordinary Build" }, call)
     await wait(sessionID)
   } catch (error) {

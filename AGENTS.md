@@ -18,13 +18,17 @@ need no local skill installation.
 - Plan follows the project's instructions, investigates the code, and asks
   one unresolved question at a time. Present a Markdown plan with acceptance
   criteria and verification steps. Do not generate a hidden JSON plan.
+  Check whether the project requires a new worktree. If so, put the new
+  branch and base in the visible header defined in the workflow specification.
 - Ask for approval once, using OpenCode's `question` tool. Offer to implement,
   continue the discussion, or cancel. Accept an explicit free-text approval
   of the final plan. An interview answer, a request for changes, or a manual
   agent switch must never start execution.
-- On approval, switch the same session to Build and pass the approved plan
-  to the LLM orchestrator. Use Build's model unless `roles.orchestrator`
-  overrides it.
+- On approval, switch the same session to Build. Complete any approved
+  worktree move before handing the plan to the orchestrator exactly once.
+  Use Build's model unless `roles.orchestrator` overrides it. On failure,
+  stop the turn and report the cause without requesting another approval
+  or delegating to other agents.
 
 ## Execution and review
 
@@ -53,9 +57,11 @@ need no local skill installation.
 
 ## Git and delivery
 
-Allow existing local edits. Do not require a clean checkout, pin a Git
-revision during planning, or create worktrees. Identify existing changes
-before dispatch so reviews and commits cover only the work for this run.
+Allow existing local edits. Do not require a clean checkout or pin a Git
+revision during planning. Use the current checkout unless the approved
+proposal calls for a new worktree. Only the plugin creates it via OpenCode.
+Identify existing changes in the execution checkout before dispatch so
+reviews and commits cover only the work for this run.
 
 Only the orchestrator writes to Git during execution. After a step passes
 its checks and review, commit it separately so regressions can be traced
@@ -66,7 +72,9 @@ in files a worker touched.
 Keep the step commits until all steps, project checks, and integration
 review pass. Only then automatically squash this run's commits into one.
 If the run's changes or commits cannot be isolated, stop and explain the
-conflict. Return control to Build for delivery under the project's rules.
+conflict. After a successful `finish`, return control to Build for delivery
+under the project's rules and the user's instructions. Keep local-only
+results local. Never start delivery on cancellation or failure.
 
 ## Releases
 
