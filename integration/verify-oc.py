@@ -11,6 +11,15 @@ MODELS = ['planning/plan-test', 'building/worker-test', 'fixing/fix-test', 'revi
 roles = {name: dict(zip(('provider', 'model'), value.split('/')))
          for name, value in zip(['worker', 'fixer', 'reviewer', 'orchestrator'], MODELS[1:])}
 plugin = {'package': os.getenv('RELAY_PACKAGE', str(ROOT.parent)), 'options': {'roles': roles}}
+BRANCH = 'macos/chat-corrections'
+
+
+def execution_root():
+    if mode != 'worktree':
+        return root
+    directory = run('git', 'for-each-ref', '--format=%(worktreepath)', f'refs/heads/{BRANCH}').stdout.strip()
+    assert directory, f'No worktree for {BRANCH}'
+    return pathlib.Path(directory)
 
 
 def tool(name, args, index=0):
@@ -24,37 +33,55 @@ def child(role, step, prompt, index=0):
 
 def respond(req):
     model = req['model']
-    history = json.dumps(req['messages'])
-    tools = {t['function']['name'] for t in req.get('tools', [])}
+    history = json.dumps(req['messages'], ensure_ascii=False)
+    tools = {t['function']['name'] for t in req.get('tools') or []}
     system = str([m['content'] for m in req['messages'] if m['role'] == 'system'])
-    if not tools:
+    replies = [m for m in req['messages'] if m['role'] == 'tool' and 'call_question' not in m['tool_call_id']]
+    n = len(replies)
+    if not tools and not replies:
         return "Title"
     if 'Ordinary Build' in str(req['messages'][-1]) or 'Ordinary planning' in history:
         assert 'You are the orchestrator.' not in system and 'relay_git' not in tools
         assert 'Stay in Plan. Read' not in system and model == 'plan-test'
+        if 'Ordinary Build' in str(req['messages'][-1]):
+            assert {'question', 'subagent'} <= tools, tools
         ordinary.append(model)
         return 'Independent turn'
     assert 'PROJECT_RELAY_RULE' in history
-    replies = [m for m in req['messages'] if m['role'] == 'tool' and 'call_question' not in m['tool_call_id']]
-    n = len(replies)
     if 'Yes, proceed' in history:
         assert model == 'plan-test'
+        if n:
+            assert 'Stopped.' in str(replies[-1])
+            assert 'Relay finished.' not in history
+            assert not tools, tools
+            return 'STOPPED_WITH_CAUSE'
         if 'You are the orchestrator.' in system:
             assert 'relay_git' in tools and 'Up to 5 repairs' in system
             return {'tool_calls': [tool('relay_git', {'action': 'stop'})]}
-        if n:
-            assert 'Stopped.' in str(replies[-1])
-            return 'STOPPED_WITH_CAUSE'
         return 'RFC approved.'
     if model in ('plan-test', 'orchestrator-test') and n == 15:
-        assert 'finish:' in str(replies[-1]), replies[-1]
-        assert 'relay_git' not in tools
+        result = str(replies[-1])
+        sha = run('git', '-C', execution_root(), 'rev-parse', 'HEAD').stdout.strip()
+        assert f'finish: {sha}' in result and 'Relay finished.' in result, result
+        assert 'relay_git' not in tools and 'You are the orchestrator.' not in system
+        assert 'shell' in tools
+        if mode == 'local-only':
+            assert 'Keep this commit local' in result and 'Continue delivery' not in result, result
+        else:
+            assert 'Continue delivery' in result and 'project rules' in result and 'local-only' in result, result
         return 'RFC_COMPLETE'
     if model == 'plan-test':
         if 'call_question' in history:
             return 'Decision received'
         assert 'Stay in Plan. Read' in system and 'relay_git' not in tools
-        return {'content': '## Proposal\nCorrect fixture.txt and other.txt. Verify both outputs.',
+        proposal = '## Proposal\nCorrect fixture.txt and other.txt. Verify both outputs.'
+        if mode == 'local-only':
+            assert 'Только локально.' in history
+            proposal += '\nТолько локально.'
+        if mode == 'worktree':
+            assert 'Use a linked worktree' in history
+            proposal = f'Relay worktree: `{BRANCH}` from `main`\n\n{proposal}'
+        return {'content': proposal,
                 'tool_calls': [tool('question', {'questions': [{
                     'header': 'RFC approval', 'question': 'Implement this RFC?',
                     'options': [{'label': label, 'description': label} for label in ('Implement', 'Discuss', 'Cancel')]
@@ -76,7 +103,10 @@ def respond(req):
     assert 'Correct fixture.txt and other.txt' in history
     if replies and 'error' in str(replies[-1]).lower():
         raise AssertionError(str(replies[-1])[:500])
+    if n == 0 and mode == 'worktree':
+        assert run('git', '-C', execution_root(), 'rev-parse', 'HEAD').stdout == base
     if n == 1:
+        assert f'Root: {execution_root()}' in str(replies[-1]), replies[-1]
         return {'tool_calls': [child('worker', 'S1', 'Write: fixture.txt'), child('worker', 'S2', 'Write: other.txt', 1)]}
     if n == 2 or (n == 3 and history.count('WRITER_DONE') < 2):
         return 'Waiting for writers'
@@ -96,6 +126,10 @@ def respond(req):
         args['files'] = ['other.txt' if n == 9 else 'fixture.txt']
     if action in ('commit', 'finish'):
         args['message'] = 'Correct both outputs' if action == 'finish' else 'Correct output'
+    if action == 'finish':
+        assert run('git', '-C', execution_root(), 'rev-parse', 'HEAD~2').stdout == base
+        if 'Только локально.' in history:
+            args['localOnly'] = True
     return {'tool_calls': [tool('relay_git', args)]}
 
 
@@ -107,32 +141,45 @@ def guarded(req):
         return 'Fixture failed'
 
 
-errors, reviews, ordinary = [], [], []
-with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
-    root, env, run = probe['fixture'](pathlib.Path(raw), httpd, MODELS, plugin)
-    (root/'personal').write_text('staged\n')
-    run('git', 'add', 'personal')
-    (root/'personal').write_text('unstaged\n')
-    base = run('git', 'rev-parse', 'HEAD').stdout
-    with probe['opencode'](root, env) as url:
-        driver = run('node', ROOT/'drive-opencode.mjs', url, root, check=False, timeout=85)
-    if driver.returncode or errors:
-        print(errors[:3], driver.stderr[:4000], (root.parent/'opencode.log').read_text()[-1000:])
-    assert not errors and driver.returncode == 0
-    assert len(ordinary) == 4
-    assert len(reviews) == 4 and '+broken' in reviews[0] and reviews[-1].count('+correct') == 2
-    assert run('git', 'rev-parse', 'HEAD^').stdout == base
-    assert run('git', 'show', '-s', '--format=%s').stdout.strip() == 'Correct both outputs'
-    assert run('git', 'status', '--porcelain').stdout == 'AM personal\n'
-    assert run('git', 'show', ':personal').stdout == 'staged\n'
-    assert (root/'personal').read_text() == 'unstaged\n'
-    assert all((root/name).read_text() == 'correct\n' for name in ['fixture.txt', 'other.txt'])
-    print('Native RFC approval, two workers, repair, review, squash and Build handoff passed')
-
-with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
-    root, env, run = probe['fixture'](pathlib.Path(raw), httpd, MODELS, plugin['package'])
-    with probe['opencode'](root, env) as url:
-        driver = run('node', ROOT/'drive-opencode.mjs', url, root, 'default', check=False, timeout=85)
-    assert not errors and driver.returncode == 0, (errors[:3], driver.stderr[:3000])
-    assert run('git', 'status', '--porcelain').stdout == ''
-    print('Default configuration, free-text approval and stop passed')
+for mode in ('in-place', 'worktree', 'local-only', 'default'):
+    errors, reviews, ordinary = [], [], []
+    with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
+        config = plugin['package'] if mode == 'default' else plugin
+        root, env, run = probe['fixture'](pathlib.Path(raw), httpd, MODELS, config)
+        if mode == 'worktree':
+            # The fixture already tracks opencode.json, including the plugin and model routes.
+            with (root/'AGENTS.md').open('a') as rules:
+                rules.write(f'Use a linked worktree on branch {BRANCH} from main for implementation.\n')
+            run('git', 'commit', '-m', 'Require linked worktree', '--', 'AGENTS.md')
+        if mode != 'default':
+            (root/'personal').write_text('staged\n')
+            run('git', 'add', 'personal')
+            (root/'personal').write_text('unstaged\n')
+        base = run('git', 'rev-parse', 'HEAD').stdout
+        with probe['opencode'](root, env) as url:
+            driver = run('node', ROOT/'drive-opencode.mjs', url, root, mode, check=False, timeout=85)
+        if driver.returncode or errors:
+            print(mode, errors[:3], driver.stderr[:4000], (root.parent/'opencode.log').read_text()[-1000:])
+        assert not errors and driver.returncode == 0
+        assert run('git', 'branch', '--show-current').stdout == 'main\n'
+        if mode == 'default':
+            assert len(ordinary) == 2
+            assert run('git', 'status', '--porcelain').stdout == ''
+            assert run('git', 'rev-parse', 'HEAD').stdout == base
+            print('Default configuration, free-text approval, tool-free stop report and Build handoff passed')
+            continue
+        assert len(ordinary) == 4
+        assert len(reviews) == 4 and '+broken' in reviews[0] and reviews[-1].count('+correct') == 2
+        assert run('git', 'status', '--porcelain').stdout == 'AM personal\n'
+        assert run('git', 'show', ':personal').stdout == 'staged\n'
+        assert (root/'personal').read_text() == 'unstaged\n'
+        target = execution_root()
+        if mode == 'worktree':
+            assert run('git', 'rev-parse', 'HEAD').stdout == base
+            assert (root/'fixture.txt').read_text() == 'original\n' and not (root/'other.txt').exists()
+            assert run('git', '-C', target, 'branch', '--show-current').stdout.strip() == BRANCH
+            assert run('git', '-C', target, 'status', '--porcelain').stdout == ''
+        assert run('git', '-C', target, 'rev-parse', 'HEAD^').stdout == base
+        assert run('git', '-C', target, 'show', '-s', '--format=%s').stdout.strip() == 'Correct both outputs'
+        assert all((target/name).read_text() == 'correct\n' for name in ['fixture.txt', 'other.txt'])
+        print(f'{mode}: native RFC approval, two workers, repair, review, squash and Build handoff passed')

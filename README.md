@@ -2,7 +2,7 @@
 
 Use `/rfc` to discuss a change in OpenCode, approve a Markdown plan and have
 Build coordinate native workers and independent reviewers. Relay works in
-your current checkout. It commits reviewed steps and squashes them into one
+your current checkout by default. It commits reviewed steps and squashes them into one
 local commit after the combined change passes review.
 
 ## Install
@@ -36,9 +36,29 @@ different models for the roles, see [the configuration example](opencode.jsonc.e
    open the subagent picker, **Enter** to inspect a session, **Ctrl+D** to
    interrupt the selected child and **↑** in a child to return to its parent.
 4. The orchestrator runs project checks and requests independent review.
-   It reports the result in Build. Publishing follows your project rules.
+   After `finish`, Build continues delivery under your project rules and
+   instructions. Ask for a local-only result to stop at the local commit.
 
 Ordinary Plan and Build conversations do not start Relay.
+
+## Projects that require a worktree
+
+If the current checkout already meets the project rules, Relay stays there.
+If the project requires a new worktree, Plan starts the proposal with the
+new branch and its starting ref, for example:
+
+```text
+Relay worktree: `macos/chat-corrections` from `origin/main`
+```
+
+Check both names before choosing **Implement**. The backticks keep underscores
+visible. Relay creates the worktree through OpenCode and moves the same session
+there before starting work. The original checkout keeps its local edits.
+**Discuss** and **Cancel** create nothing.
+
+Relay must be available in the new checkout. If the move fails, Relay reports
+the cause and the worktree path when available. Check that directory before
+starting another RFC. A second approval in Build cannot resume a stopped run.
 
 ## Working with local changes
 
@@ -58,7 +78,7 @@ inspect the checkout before starting another RFC.
 ## Upgrading from 0.9.x
 
 - Replace the Plan → `/relay-run` workflow with `/rfc`. The hidden JSON plan,
-  separate worktrees, `/relay` panel and Alt+R binding are gone.
+  `/relay` panel and Alt+R binding are gone. Workers share one checkout.
 - Successful runs now create a commit. Previously Relay staged the result.
 - `maxParallel` defaults to 2 (1–4). `maxFixRounds` defaults to 5 (0–10)
   per step and separately for integration. Set it to 0 to stop at the first

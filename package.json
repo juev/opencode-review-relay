@@ -1,6 +1,6 @@
 {
   "name": "opencode-review-relay",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Plan an RFC and coordinate native OpenCode subagents for implementation and independent review.",
   "type": "module",
   "license": "MIT",
@@ -32,6 +32,7 @@
     "url": "git+https://github.com/juev/opencode-review-relay.git"
   },
   "dependencies": {
-    "@opencode/plugin": "2.5.1"
+    "@opencode/plugin": "2.5.1",
+    "commonmark": "0.31.2"
   }
 }
