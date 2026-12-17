@@ -174,8 +174,11 @@ Only the active Build orchestrator can call `relay_git`. It uses these actions:
    request. Build then reports the result without pushing or publishing.
    Otherwise Build follows project rules and the user's instructions. RFC
    approval alone does not authorize publication.
-6. On failure, `stop` leaves the work in place. Report the reason, attempted
-   repairs and remaining issues. The default budget allows five repairs for
+6. On cancellation or a blocker, `stop` requires a nonblank `reason`.
+   A missing or blank reason leaves the run active. A successful stop returns
+   the reason and checkout path and leaves the work in place. Report both
+   along with attempted repairs and remaining issues. Check the last allowed
+   fix and request fresh review if checks pass. The default budget allows five repairs for
    each step and five for integration. Reusing an existing step ID for more
    work counts as a repair.
 

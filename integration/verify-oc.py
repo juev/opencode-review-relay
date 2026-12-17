@@ -158,13 +158,14 @@ def respond(req):
     if 'Yes, proceed' in history:
         assert model == 'plan-test'
         if n:
-            assert 'Stopped.' in str(replies[-1])
+            assert 'Stopped. Reason: S1 needs an unapproved file' in str(replies[-1])
+            assert 'Worktree:' in str(replies[-1])
             assert 'Relay finished.' not in history
             assert not tools, tools
             return 'STOPPED_WITH_CAUSE'
         if 'You are the orchestrator.' in system:
             assert 'relay_git' in tools and 'Up to 5 repairs' in system
-            return {'tool_calls': [tool('relay_git', {'action': 'stop'})]}
+            return {'tool_calls': [tool('relay_git', {'action': 'stop', 'reason': 'S1 needs an unapproved file'})]}
         return 'RFC approved.'
     completed = sum(str(m['content']).count('<background-result kind="subagent"')
                     for m in req['messages'] if m['role'] == 'user')

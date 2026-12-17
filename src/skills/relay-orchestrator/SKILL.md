@@ -53,10 +53,13 @@ results. Omit unrelated steps and interview history.
    Wait for the verdict before preparing another review.
 4. On REQUEST CHANGES or a failed check, give `relay-fixer` the same step
    ID, defect, evidence, expected behavior, invariants, checks and Write lines.
-   Check again and request a fresh review. For INCOMPLETE, obtain the missing
-   evidence and retry review.
-   If blocked or out of repairs, call `relay_git` with action `stop` and
-   explain the failure, attempted fixes, why they failed and what remains.
+   After each fix, including the last allowed round, rerun checks and request
+   a fresh review if they pass. The repair limit applies to another fix,
+   not to verification. For INCOMPLETE, obtain the missing evidence and retry review.
+   Use `relay_git` action `stop` only for cancellation or a concrete blocker,
+   including a required repair beyond the limit. Set `reason` to the affected
+   step, the evidence and why the next approved action cannot proceed.
+   Report the reason, checkout path, attempted fixes and remaining work.
 5. After APPROVE and passing checks, call `relay_git` with action `commit`
    and a descriptive `message`. Commit one reviewed step at a time.
 6. After all steps, run Integration verification and full project checks.

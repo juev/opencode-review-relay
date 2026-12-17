@@ -58,7 +58,8 @@ Ordinary Plan and Build conversations do not start Relay.
 The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
 planning skill. You approve the whole visible document once. Build can run
 steps sequentially if it discovers a conflict. If the work needs a different
-design or broader scope, Build stops and explains why.
+design or broader scope, Build stops and explains why. When Build calls
+`stop`, Relay shows the reason and the checkout path. Edits stay in place.
 
 Each reviewer gets the complete patch before its tool history. This lets a
 provider reuse the patch across requests in that review when prompt caching

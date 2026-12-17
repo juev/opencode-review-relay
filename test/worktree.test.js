@@ -290,7 +290,7 @@ test("reload waits for the writer and retains pending ownership, repair limits a
   await assert.rejects(next.child("relay-worker", "S2", "output"), /Concurrent write/)
   await assert.rejects(next.child("relay-fixer", "S1", "output"), /Repair limit/)
   await next.git("review", { files: ["output"] })
-  await next.git("stop")
+  await next.git("stop", { reason: "Repair limit reached for S1" })
   await next.dispose()
   const last = await f.load(f.directory)
   await assert.rejects(last.git("start"), /No approved/)
@@ -400,9 +400,27 @@ test("move once, await target readiness, use only its checkout and restore the m
   assert.equal(f.git("-C", f.target, "branch", "--show-current"), branch)
   assert.equal(f.git("-C", f.directory, "branch", "--show-current"), "main")
   assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? dirty")
-  assert.ok((await target.git("stop")).content.includes(f.target))
+  assert.ok((await target.git("stop", { reason: "Missing prerequisite" })).content.includes(f.target))
   assert.deepEqual(f.info.model, f.model)
   assert.throws(() => target.before("question"), /stopped/)
+})
+
+test("stop requires a blocker and reports it with the existing checkout", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nCorrect chat")
+  await f.notified
+  await f.source.git("start")
+  for (const reason of [undefined, " \n ", 42]) {
+    await assert.rejects(f.source.git("stop", { reason }), /reason/)
+  }
+  await f.source.child("relay-worker", "S1", "output")
+  writeFileSync(join(f.directory, "output"), "partial")
+  const reason = "S1 needs a schema change outside the approved scope"
+  const { content } = await f.source.git("stop", { reason })
+  assert.ok(content.includes(reason))
+  assert.ok(content.includes(f.directory))
+  assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? output")
+  assert.deepEqual((await f.source.context()).tools, {})
 })
 
 test("stop preserves a manual variant change on the same orchestrator model", async t => {
@@ -411,7 +429,7 @@ test("stop preserves a manual variant change on the same orchestrator model", as
   await f.notified
   const selected = { providerID: "test", id: "custom", variant: "medium" }
   f.info.model = selected
-  await f.source.git("stop")
+  await f.source.git("stop", { reason: "User cancelled" })
   assert.deepEqual(f.info.model, selected)
 })
 
@@ -444,7 +462,7 @@ test("an in-place free-text approval keeps the old workflow but stop blocks ever
   await f.approve("## Plan\nFix chat", "Yes, proceed")
   assert.equal((await f.notified).path, f.directory)
   assert.deepEqual(f.created, [])
-  await f.source.git("stop")
+  await f.source.git("stop", { reason: "User cancelled" })
   f.emit("session.execution.succeeded")
   f.emit("session.agent.selected", { agent: "build" })
   await setImmediate()
@@ -470,7 +488,7 @@ for (const timing of ["during Build", "while reporting stop"]) {
     assert.equal((await f.notified).resume, true)
     await target.context()
     if (timing === "while reporting stop") {
-      assert.ok((await target.git("stop")).content.includes(f.target))
+      assert.ok((await target.git("stop", { reason: "User cancelled" })).content.includes(f.target))
       assert.deepEqual((await target.context()).tools, {})
     }
     assert.deepEqual(f.interrupts, [])
@@ -498,7 +516,7 @@ for (const [before, after] of [[1, 0], [2, 0], [0, 2], [1, 1]]) {
     assert.ok((await f.source.context()).tools.relay_git)
     for (let i = 0; i < before; i++) await prompt(`queued-${i}`)
     if (before > 1) assert.ok((await f.source.context()).tools.relay_git)
-    await f.source.git("stop")
+    await f.source.git("stop", { reason: "User cancelled" })
     for (let i = before; i < before + after; i++) await prompt(`queued-${i}`)
     f.messages.push({ type: "synthetic", id: "notice", text: "Ordinary Build" })
     assert.deepEqual((await f.source.context()).tools, {})

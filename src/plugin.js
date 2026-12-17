@@ -55,6 +55,7 @@ const gitInput = {
     action: { type: "string", enum: ["start", "review", "commit", "finish", "stop"] },
     files: { type: "array", items: { type: "string" }, description: "Exact changed paths for a step; omit for integration" },
     message: { type: "string", description: "Commit message for commit or finish" },
+    reason: { type: "string", description: "Required for stop: what prevents the next approved action?" },
     localOnly: { type: "boolean", description: "For finish: set true when the user wants only a local result" },
   },
   required: ["action"], additionalProperties: false,
@@ -330,7 +331,7 @@ export const definition = {
       }
     }
 
-    async function gitAction({ action, files, message, localOnly }, call) {
+    async function gitAction({ action, files, message, reason, localOnly }, call) {
       const { sessionID, agent } = call
       const run = sessions.get(sessionID)
       if (agent !== "build" || call.codemode || run?.phase !== "build") throw new Error("No approved RFC")
@@ -341,8 +342,10 @@ export const definition = {
       run.busy = done.promise
       try {
         if (action === "stop") {
-          const content = "Stopped. Preserve the checkout and report the cause and unresolved work." +
-            (run.created ? `\nWorktree: ${run.created}` : "")
+          if (typeof reason !== "string" || !reason.trim()) {
+            throw new Error("stop requires a reason. The RFC is still active. Continue checks and review unless blocked.")
+          }
+          const content = `Stopped. Reason: ${reason.trim()}\nWorktree: ${run.git?.root ?? run.created ?? directory}`
           await close(run, content)
           return { content }
         }
@@ -441,7 +444,7 @@ export const definition = {
       }
       if (stopped.has(input.sessionID) || lateTargets.get(input.sessionID)?.has(here)) {
         for (const name of Object.keys(input.tools)) delete input.tools[name]
-        input.system.push({ type: "text", text: "Relay stopped. Respond only with a final explanation of the stop and remaining work." })
+        input.system.push({ type: "text", text: "Relay stopped. Respond only with a final explanation. Include the reason, checkout path, attempted fixes and remaining work when known." })
         return
       }
       const run = sessions.get(input.sessionID)
