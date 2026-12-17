@@ -34,6 +34,10 @@ need no local skill installation.
 
 ## Execution and review
 
+- On plugin reload, resume only an approved Build through the live transfer
+  in the same server process. Verify the original checkout and step history,
+  preserve repair limits and require fresh review for pending work. Never
+  infer approval from Git, a transcript or a stored checkpoint alone.
 - `relay-orchestrator` checks the approved steps against the checkout, keeps
   their IDs and dependencies, and sends self-contained assignments to native
   OpenCode subagents. Stop if the design or scope must change. Use OpenCode's

@@ -1,5 +1,6 @@
 import { parseConfig } from "./config.js"
 import { beginGit } from "./git.js"
+import { claim, continuation, park, restore, sameModel } from "./reload.js"
 import { guardWrite, registerRoles, reserve, skills } from "./roles.js"
 import { createWorktree, verifyWorktree, worktreeIntent } from "./worktree.js"
 
@@ -62,8 +63,7 @@ const gitInput = {
 const busy = info => info.time.busy > (info.time.idle ?? 0)
 // OpenCode can load this module separately for two locations in one checkout.
 const activeRoots = globalThis[Symbol.for("review-relay.activeRoots")] ??= new Map()
-// Locations share only live receivers, moves in flight and stopped-turn guards.
-// Only the live handoff can authorize execution, never a replayed transcript.
+// Neither a move nor a reload can recover approval from the transcript.
 const { receivers, moves, stopped } = globalThis[Symbol.for("review-relay.moves")] ??= {
   receivers: new Map(), moves: new Map(), stopped: new Map(),
 }
@@ -72,6 +72,12 @@ const { receivers, moves, stopped } = globalThis[Symbol.for("review-relay.moves"
 const lateTargets = globalThis[Symbol.for("review-relay.lateTargets")] ??= new Map()
 const destination = (projectID, directory) => JSON.stringify([projectID, directory])
 const callKey = event => JSON.stringify([event.sessionID, event.messageID, event.id])
+
+function newRun(sessionID) {
+  const controller = new AbortController()
+  return { sessionID, controller, signal: controller.signal, phase: "starting",
+    prompts: new Set(), active: new Set(), attempts: new Map(), owners: new Map() }
+}
 
 export const definition = {
   id: PLUGIN_ID,
@@ -84,6 +90,8 @@ export const definition = {
     const registrations = []
     const { directory } = ctx.location
     const here = destination(ctx.location.project.id, directory)
+    const location = JSON.stringify([here, ctx.location.workspaceID])
+    let unloading = false
 
     async function close(run, reason) {
       if (sessions.get(run.sessionID) !== run) return
@@ -101,13 +109,12 @@ export const definition = {
       const active = [...children].filter(([, job]) => job.run === run)
       await Promise.allSettled(active.map(([sessionID]) => ctx.session.interrupt({ sessionID, resume: false })))
       for (const [id] of active) children.delete(id)
-      if (activeRoots.get(run.git?.root) === run) activeRoots.delete(run.git.root)
+      const root = run.git?.root ?? run.reservedRoot
+      if (activeRoots.get(root) === run) activeRoots.delete(root)
       if (run.previousModel) {
         await run.modelChange?.catch(() => {})
         const info = await ctx.session.get({ sessionID: run.sessionID })
-        const selected = config.orchestrator
-        if (info.model?.id === selected.id && info.model.providerID === selected.providerID &&
-            info.model.variant === selected.variant) {
+        if (sameModel(info.model, run.selected)) {
           await ctx.session.switchModel({ sessionID: run.sessionID, model: run.previousModel })
         }
       }
@@ -137,10 +144,9 @@ export const definition = {
     }
 
     async function start({ sessionID, prompt, delivery }) {
+      if (unloading) throw new Error("Relay is reloading")
       if (sessions.has(sessionID) || moves.has(sessionID)) throw new Error("An RFC is already active in this session")
-      const controller = new AbortController()
-      const run = { sessionID, controller, signal: controller.signal, phase: "starting",
-        prompts: new Set(), active: new Set(), attempts: new Map(), owners: new Map() }
+      const run = newRun(sessionID)
       sessions.set(sessionID, run)
       try {
         const info = await ctx.session.get({ sessionID })
@@ -238,6 +244,9 @@ export const definition = {
       const { sessionID } = run
       if (run.tree) await verifyWorktree(ctx, run)
       const build = await checkSession(run, "build")
+      run.plan = plan
+      run.limits = { maxParallel: config.maxParallel, maxFixRounds: config.maxFixRounds }
+      run.selected = config.orchestrator
       if (config.orchestrator) {
         // A session that uses the default model may have no explicit selection.
         run.previousModel = build.model ?? run.planningModel
@@ -258,12 +267,78 @@ export const definition = {
       return resume(run, plan).catch(error => fail(run, error.message))
     }
 
+    async function checkRecovery(run, updated) {
+      const info = await ctx.session.get({ sessionID: run.sessionID })
+      run.signal.throwIfAborted()
+      if (info.id !== run.sessionID || info.agent !== "build" || info.parentID || info.revert || info.time.archived ||
+          (updated !== undefined && updated !== info.time.updated) ||
+          destination(info.projectID, info.location.directory) !== here ||
+          info.location.workspaceID !== ctx.location.workspaceID ||
+          (run.selected && !sameModel(info.model, run.selected))) {
+        throw new Error("The Build session changed during Relay reload")
+      }
+      return info.time.updated
+    }
+
+    async function recover(ticket) {
+      const { sessionID, root, previousModel, selected, created } = ticket
+      const run = Object.assign(newRun(sessionID), { phase: "restoring", reservedRoot: root, previousModel, selected, created })
+      sessions.set(sessionID, run)
+      try {
+        if (root) {
+          if (activeRoots.get(root) !== ticket) throw new Error("Relay lost the checkout reservation")
+          activeRoots.set(root, run)
+        }
+        await restore(ctx, ticket, run)
+        await checkRecovery(run, ticket.updated)
+        for (const key of ["maxParallel", "maxFixRounds"]) run.limits[key] = Math.min(run.limits[key], config[key])
+        run.phase = "build"
+        run.recovering = true
+        await ctx.session.synthetic({
+          sessionID, resume: true, description: "Relay · Resume RFC", text: continuation(run),
+        })
+      } catch (error) {
+        await fail(run, error.message)
+      }
+    }
+
+    async function suspend(run) {
+      try {
+        // A commit or finish already in flight must settle under its original
+        // owner. In particular, never checkpoint the pre-squash tip afterwards.
+        if (run.busy) await run.busy
+        if (run.signal.aborted) return
+        if (run.phase !== "build") throw new Error("Relay unloaded")
+        if ([...pending.values()].some(job => run.active.has(job))) {
+          throw new Error("Relay reloaded during an unconfirmed subagent launch")
+        }
+        if (run.background || [...run.active].some(job => job.background)) {
+          throw new Error("Relay cannot verify that background work stopped during reload")
+        }
+        const active = [...children].filter(([, job]) => job.run === run)
+        await Promise.all(active.map(async ([sessionID]) => {
+          await ctx.session.interrupt({ sessionID, resume: false })
+          await ctx.session.wait({ sessionID })
+          settle(sessionID, false)
+        }))
+        const updated = await checkRecovery(run)
+        await park(ctx, location, run, activeRoots, updated)
+        sessions.delete(run.sessionID)
+        run.controller.abort(new Error("Relay reloaded"))
+      } catch (error) {
+        await fail(run, error.message)
+      }
+    }
+
     async function gitAction({ action, files, message, localOnly }, call) {
       const { sessionID, agent } = call
       const run = sessions.get(sessionID)
       if (agent !== "build" || call.codemode || run?.phase !== "build") throw new Error("No approved RFC")
+      if (unloading) throw new Error("Relay is reloading")
       if (run.busy || run.active.size) throw new Error("Wait for all active Relay work to finish")
-      run.busy = true
+      if (run.recovering && !["start", "stop"].includes(action)) throw new Error("Verify recovery with relay_git start")
+      const done = Promise.withResolvers()
+      run.busy = done.promise
       try {
         if (action === "stop") {
           const content = "Stopped. Preserve the checkout and report the cause and unresolved work." +
@@ -273,24 +348,31 @@ export const definition = {
         }
         run.call = call
         if (action === "start" && !run.git) {
+          if (run.recovering) await checkRecovery(run)
           const git = await beginGit(directory, async args => {
             await ctx.permission.assert({
               sessionID, agent, action: "shell", resources: [`git ${args.join(" ")}`],
               source: { type: "tool", messageID: run.call.messageID, id: run.call.id },
             })
             if (sessions.get(sessionID) !== run || run.call.signal.aborted) throw new Error("RFC interrupted")
-          })
-          if (run.tree) {
+          }, run.saved)
+          if (run.tree && !run.saved) {
             await verifyWorktree(ctx, run)
             const info = await ctx.session.get({ sessionID })
             if (destination(info.projectID, info.location.directory) !== here || git.root !== directory) {
               throw new Error("The session left the approved worktree")
             }
           }
+          if (run.recovering) await checkRecovery(run)
           run.signal.throwIfAborted()
-          if (activeRoots.has(git.root)) throw new Error("Another RFC is running in this checkout")
+          if (activeRoots.has(git.root) && activeRoots.get(git.root) !== run) {
+            throw new Error("Another RFC is running in this checkout")
+          }
           activeRoots.set(git.root, run)
           run.git = git
+          run.recovering = false
+          run.saved = undefined
+          run.retry = undefined
         }
         if (!run.git) throw new Error("Call start before dispatch")
         if (action === "start") return { content: `Root: ${run.git.root}\nExisting edits: ${JSON.stringify(run.git.initial)}` }
@@ -324,6 +406,7 @@ export const definition = {
       } finally {
         run.call = undefined
         run.busy = false
+        done.resolve()
       }
     }
 
@@ -363,13 +446,18 @@ export const definition = {
       }
       const run = sessions.get(input.sessionID)
       const executing = input.agent === "build" && run?.phase === "build"
+      if (run?.phase === "restoring" || run?.recovering) {
+        for (const name of Object.keys(input.tools)) if (!executing || name !== "relay_git") delete input.tools[name]
+        input.system.push({ type: "text", text: "Relay reload: call relay_git start before continuing the approved RFC." })
+        return
+      }
       if (!executing) delete input.tools.relay_git
       if (input.agent === "plan" && run?.phase === "plan") {
         run.planningModel = input.model
         input.system.push({ type: "text", text: skills["relay-grill-me"].content })
       } else if (executing) {
         input.system.push({ type: "text", text: `${skills["relay-orchestrator"].content}
-At most ${config.maxParallel} concurrent children. Up to ${config.maxFixRounds} repairs per step and separately for Final.` })
+At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFixRounds} repairs per step and separately for Final.` })
       } else if (input.agent === "relay-reviewer") {
         const info = await ctx.session.get({ sessionID: input.sessionID })
         const review = sessions.get(info.parentID)?.review
@@ -382,10 +470,14 @@ At most ${config.maxParallel} concurrent children. Up to ${config.maxFixRounds} 
         throw new Error("Relay stopped. Report the failure without further tools.")
       }
       const run = sessions.get(event.sessionID)
+      if (unloading && (run || children.has(event.sessionID))) throw new Error("Relay is reloading")
+      if (run?.phase === "restoring" || (run?.recovering && event.tool !== "relay_git")) {
+        throw new Error("Verify recovery with relay_git start")
+      }
       if (moves.has(event.sessionID) || run?.phase === "switching") throw new Error("RFC handoff in progress")
       if (event.tool === "subagent") {
         if (run?.phase === "build") {
-          pending.set(callKey(event), reserve(run, event.input, config))
+          pending.set(callKey(event), reserve(run, event.input, run.limits))
         } else if (event.input.agent?.startsWith("relay-") && event.input.agent.slice(6) in config.profiles) {
           throw new Error("Relay roles require an approved /rfc")
         }
@@ -423,6 +515,9 @@ At most ${config.maxParallel} concurrent children. Up to ${config.maxFixRounds} 
       children.delete(id)
     }
     registrations.push(await ctx.session.hook("experimental.idle", ({ sessionID, background }) => {
+      // session.wait can return while a background shell is still running.
+      const owner = sessions.get(sessionID) ?? children.get(sessionID)
+      if (owner) owner.background = background.some(job => job.kind !== "subagent" && job.sessionID === sessionID)
       if (!background.length) settle(sessionID, true)
     }))
 
@@ -493,12 +588,14 @@ At most ${config.maxParallel} concurrent children. Up to ${config.maxFixRounds} 
       name: "rfc", description: "Plan, review and implement a change with native subagents", execute: start,
     })))
     receivers.set(here, receive)
+    await Promise.all(claim(location).map(recover))
     for (const move of moves.values()) if (move.key === here) move.ready.resolve()
     if (config.ignored.length) console.warn(`Relay ignores legacy settings: ${config.ignored.join(", ")}`)
     return async () => {
+      unloading = true
       if (receivers.get(here) === receive) receivers.delete(here)
+      await Promise.all([...sessions.values()].map(suspend))
       abort.abort()
-      for (const run of sessions.values()) fail(run, "Relay unloaded")
       await observer
       await Promise.all(cleanups)
       await Promise.all(registrations.map(item => item.dispose()))

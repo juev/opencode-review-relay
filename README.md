@@ -95,8 +95,20 @@ of the OpenCode server and can affect other files. There is no sandbox or
 automatic rollback.
 
 On failure, inspect `git status`, `git diff` and `git log`. Earlier step
-commits and unfinished edits stay in place. A reload loses the active run;
-inspect the checkout before starting another RFC.
+commits and unfinished edits stay in place.
+
+## Updating Relay during an RFC
+
+If OpenCode reloads Relay during an approved Build, the same session can
+continue without another approval. Relay checks the checkout and keeps the
+step commits. Build inspects unfinished work, repeats the relevant checks
+and requests a fresh review before committing or squashing.
+
+Both plugin versions must support recovery. **Finish runs started on 0.12.0
+or earlier before upgrading.** Recovery requires the same OpenCode server
+process and a replacement plugin within 30 seconds. It does not cover Plan,
+worktree creation or a server restart. If Relay cannot verify the session or
+isolate the changes, it stops and leaves the work in place.
 
 ## Upgrading from 0.9.x
 

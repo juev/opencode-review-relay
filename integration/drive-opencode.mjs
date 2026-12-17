@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
+import { readFileSync, writeFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -59,7 +60,7 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
   const sessionID = await create("build")
   const messages = async () => (await client.message.list({ sessionID, limit: 80 }, call)).data
   try {
-    const text = mode === "local-only" ? "Fix both outputs. Только локально." : "Fix both outputs"
+    const text = mode === "local-only" ? "Fix both outputs. Только локально." : "Fix the outputs"
     await session.command({ sessionID, name: "rfc", text }, call)
     const form = await until(async () => (await session.form.list({ sessionID }, call))[0], "approval")
     assert.equal(form.fields[0].title, "RFC approval")
@@ -78,6 +79,18 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
       continue
     }
     const report = mode === "default" ? "STOPPED_WITH_CAUSE" : "RFC_COMPLETE"
+    if (mode === "reload") {
+      await until(async () => {
+        const history = JSON.stringify(await messages())
+        if (history.includes("Fixture failed")) throw new Error("Scripted model failed before reload")
+        return history.includes("RELOAD_NOW")
+      }, "integration review before reload", driverTimeout)
+      await wait(sessionID)
+      const path = process.env.XDG_CONFIG_HOME + "/opencode/opencode.json"
+      const config = JSON.parse(readFileSync(path, "utf8"))
+      config.plugins[0].package = process.env.UPGRADE_PACKAGE
+      writeFileSync(path, JSON.stringify(config))
+    }
     await until(async () => {
       const history = JSON.stringify(await messages())
       if (history.includes("Fixture failed")) throw new Error("Scripted model failed")
@@ -96,7 +109,9 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
       await assertInPlace(sessionID)
     }
     const children = (await session.list({}, call)).data.filter(s => s.parentID === sessionID)
-    assert.deepEqual(children.map(c => c.agent).sort(), mode === "default" ? [] : [
+    assert.deepEqual(children.map(c => c.agent).sort(), mode === "default" ? [] : mode === "reload" ? [
+      ...Array(6).fill("relay-reviewer"), ...Array(5).fill("relay-worker"),
+    ] : [
       "relay-fixer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-worker", "relay-worker",
     ])
     for (const child of children) assert.equal(child.location.directory, result.location.directory)

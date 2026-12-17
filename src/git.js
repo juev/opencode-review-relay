@@ -17,7 +17,7 @@ export function filePath(path) {
 
 // Keep a list of the paths we must leave alone, not a copy of the user's tree.
 // The commit chain begins at execution, never while the user is planning.
-export async function beginGit(directory, authorize = async () => {}) {
+export async function beginGit(directory, authorize = async () => {}, saved) {
   let cwd = directory
   const git = async (...args) => {
     await authorize(args)
@@ -26,19 +26,21 @@ export async function beginGit(directory, authorize = async () => {}) {
   cwd = (await git("rev-parse", "--show-toplevel")).trimEnd()
   const head = async () => (await git("rev-parse", "--verify", "HEAD")).trim()
   const branch = async () => (await git("rev-parse", "--symbolic-full-name", "HEAD")).trim()
-  const base = await head()
+  const common = (await git("rev-parse", "--path-format=absolute", "--git-common-dir")).trimEnd()
+  let tip = await head()
   const ref = await branch()
-  let tip = base
-  let commits = 0
+  const base = saved?.base ?? tip
+  const commits = saved?.commits ?? []
 
   async function changes() {
     const raw = await git("status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all")
     return new Map(raw.split("\0").filter(Boolean).map(row => [row.slice(3), row.slice(0, 2)]))
   }
-  const initial = await changes()
+  const status = await changes()
+  const initial = saved ? new Set(saved.initial) : new Set(status.keys())
   const ignoreCase = (await git("config", "--type=bool", "--default=false", "core.ignorecase")).trim() === "true"
   const key = file => ignoreCase ? file.normalize("NFC").toLowerCase() : file
-  const protectedPaths = new Set([...initial.keys()].map(key))
+  const protectedPaths = new Set([...initial].map(key))
   const checkTip = async () => {
     if (await branch() !== ref || await head() !== tip) {
       throw new Error("The checkout changed outside Relay. Keep the step commits and inspect the history.")
@@ -59,11 +61,46 @@ export async function beginGit(directory, authorize = async () => {}) {
   }
   const flags = ["--no-ext-diff", "--no-textconv", "--binary", "--no-renames"]
 
+  // Detect replacements, deletions and edits during the handoff, including
+  // new files that are not in Git yet. Never follow a link supplied by a writer.
+  function fingerprint(file) {
+    available(file)
+    const stat = lstatSync(join(cwd, file), { throwIfNoEntry: false, bigint: true })
+    if (!stat) return null
+    if (!stat.isFile()) throw new Error(`Expected a regular file: ${file}`)
+    return [stat.dev, stat.ino, stat.mode, stat.size, stat.ctimeNs, stat.mtimeNs].join(":")
+  }
+  function checkpoint(owners) {
+    const pending = [...owners.keys()].map(file => [file, fingerprint(file)])
+    return { root: cwd, common, ref, base, commits, initial: [...initial], pending }
+  }
+  if (saved) {
+    if (cwd !== saved.root || common !== saved.common || ref !== saved.ref ||
+        tip !== (commits.at(-1)?.sha ?? base)) {
+      throw new Error("Checkout, branch or HEAD changed during Relay reload")
+    }
+    if (commits.length) {
+      const history = await git("rev-list", "--reverse", "--parents", `${base}..${tip}`, "--")
+      const expected = commits.map(({ sha }, i) => `${sha} ${commits[i - 1]?.sha ?? base}\n`).join("")
+      if (history !== expected) throw new Error("Relay step history changed during reload")
+    }
+    const pending = new Map(saved.pending)
+    for (const [file, state] of status) {
+      if (!initial.has(file) && (!pending.has(file) || (state !== "??" && state[0] !== " "))) {
+        throw new Error(`Cannot isolate change after Relay reload: ${file}`)
+      }
+    }
+    for (const [file, before] of pending) {
+      if (fingerprint(file) !== before) throw new Error(`File changed during Relay reload: ${file}`)
+    }
+    await checkTip()
+  }
+
   async function review(files) {
     await checkTip()
     const status = await changes()
     if (!files) {
-      if (!commits) throw new Error("No reviewed commits for integration")
+      if (!commits.length) throw new Error("No reviewed commits for integration")
       for (const file of status.keys()) {
         if (!initial.has(file)) throw new Error(`Uncommitted change before integration: ${file}`)
       }
@@ -110,8 +147,8 @@ export async function beginGit(directory, authorize = async () => {}) {
         throw new Error("The commit includes unexpected history or paths; inspect it before continuing")
       }
       tip = actual
-      commits++
-    } else if (commits > 1) {
+      commits.push({ step: candidate.step, sha: tip })
+    } else if (commits.length > 1) {
       // The tree is identical. A conditional ref update preserves the real
       // index and worktree, and cannot squash an intervening commit.
       const replacement = (await git("commit-tree", `${tip}^{tree}`, "-p", base, "-m", message)).trim()
@@ -121,5 +158,5 @@ export async function beginGit(directory, authorize = async () => {}) {
     }
     return tip
   }
-  return { root: cwd, initial: [...initial.keys()], key, available, review, record }
+  return { root: cwd, initial: [...initial], key, available, review, record, checkpoint }
 }

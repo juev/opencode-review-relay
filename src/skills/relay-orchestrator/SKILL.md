@@ -8,6 +8,12 @@ rules. Call `relay_git` with action `start` before dispatch. Inspect existing
 edits; do not overwrite or include them. If a necessary file already has user
 edits, stop and explain the overlap. Never use shell commands to write to Git.
 
+After a Relay reload, call `start` to verify the saved checkout. Keep recorded
+commits and continue from the first unfinished step. Inspect partial edits
+before assigning more work. Repeat the relevant checks and request a fresh
+review for pending changes or integration. Never reuse a pre-reload verdict
+to commit or finish.
+
 Relay has already handled any approved worktree move. Use the root reported
 by `start` for all steps, checks and reviews. Never create a worktree or move
 the session yourself. If the checkout conflicts with project rules or Relay

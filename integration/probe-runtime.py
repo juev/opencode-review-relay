@@ -9,6 +9,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append((self.path, req))
         answer = self.server.respond(req)
+        if answer is None:  # The fixture held this request until the client cancelled it.
+            return
         delta = answer if isinstance(answer, dict) else {'content': answer}
         def frame(delta, finish=None):
             return {'id':'chatcmpl-fixture','object':'chat.completion.chunk','created':1,'model':req['model'],'choices':[{'index':0,'delta':delta,'finish_reason':finish}]}

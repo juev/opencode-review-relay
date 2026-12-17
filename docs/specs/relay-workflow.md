@@ -73,6 +73,37 @@ move after cancellation. Relay interrupts that turn and reports the target.
 The first manual move to the same target can trigger the same guard if
 OpenCode never delivered the cancelled move.
 
+## Reload during Build
+
+Only an approved Build can transfer to a replacement plugin. Plan, approval
+and the worktree move still require the original instance. A server restart,
+an old transcript or a stored checkpoint alone cannot authorize execution.
+
+1. On unload, Relay blocks new dispatches and waits for any running
+   `relay_git` action. A completed `finish`, cancellation or `stop` ends
+   the run. Relay interrupts active children and waits for them to stop.
+   An unconfirmed launch or outstanding background shell prevents recovery.
+2. Relay writes a checkpoint to OpenCode plugin storage. It includes the
+   approved Markdown, session and worktree, model selection, limits, repair
+   counts, path owners and pending review ID. After `start` it also records
+   the Git root, common directory, branch, original base, step IDs and SHAs,
+   protected paths and file metadata for pending assignments.
+3. One replacement at the same location can claim the checkpoint within
+   30 seconds in the same process. It consumes the record and checks its
+   digest, session and selected orchestrator model. The checkout stays
+   reserved throughout the transfer. The stricter of the previous and
+   current limits applies.
+4. Build receives a continuation in the same session. Only `relay_git start`
+   and `stop` are available until verification succeeds. `start` checks
+   the saved checkout, branch, HEAD, full parent chain and outstanding edits.
+   It keeps the original baseline. If the run had not reached `start`, the
+   usual first-start checks apply. On a mismatch Relay stops without
+   changing Git.
+5. Build continues from the first unfinished step. It checks partial work
+   before assigning more changes. It repeats checks and review for pending
+   changes or integration. The old review cannot authorize `commit` or
+   `finish`. A completed step keeps its commit until the final squash.
+
 ## Orchestration
 
 Build uses `relay-orchestrator`. It checks the approved steps against the
