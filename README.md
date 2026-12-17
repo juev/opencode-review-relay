@@ -26,13 +26,15 @@ different models for the roles, see [the configuration example](opencode.jsonc.e
 /rfc Reject duplicate names when importing a project. Cover the failure case.
 ```
 
-1. Plan investigates the project and asks about open decisions. It presents
-   the proposal and asks for a decision with OpenCode's `question` tool.
+1. Plan investigates the project and asks about open decisions. The RFC
+   starts with a summary and scope. Each implementation step lists its
+   dependencies, files, expected behavior and checks.
 2. Choose **Implement** to approve, **Discuss** to revise, or **Cancel** to
    stop. You can also type a reply. Plan interprets free text, so use the
    buttons for an unambiguous decision. Switching agents manually does not
    approve a proposal.
-3. Build delegates work to native subagents. In the TUI, press **↓** to
+3. Build checks the approved steps against the checkout and delegates ready
+   steps to native subagents. In the TUI, press **↓** to
    open the subagent picker, **Enter** to inspect a session, **Ctrl+D** to
    interrupt the selected child and **↑** in a child to return to its parent.
 4. The orchestrator runs project checks and requests independent review.
@@ -40,6 +42,15 @@ different models for the roles, see [the configuration example](opencode.jsonc.e
    instructions. Ask for a local-only result to stop at the local commit.
 
 Ordinary Plan and Build conversations do not start Relay.
+
+The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
+planning skill. You approve the whole visible document once. Build can run
+steps sequentially if it discovers a conflict. If the work needs a different
+design or broader scope, Build stops and explains why.
+
+Each reviewer gets the complete patch before its tool history. This lets a
+provider reuse the patch across requests in that review when prompt caching
+is available.
 
 ## Projects that require a worktree
 

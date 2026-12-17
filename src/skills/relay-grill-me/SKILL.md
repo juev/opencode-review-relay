@@ -20,15 +20,88 @@ Keep the English label, `from` and both pairs of backticks. Use no heading,
 bullet, indentation or code fence around the line. Omit it entirely for work
 in place. Never create a worktree or move the session yourself.
 
-Present the full proposal as visible Markdown text immediately before calling
-`question` in the same response. Include the goal, scope, decisions, proposed
-changes, acceptance criteria and verification. Preserve any user limits on
-delivery, including requests to keep the result local. Do not write a file or JSON.
+Design the implementation now. Build must be able to dispatch each step from
+the approved text without reconstructing the interview. Keep a small change
+to one concise step. Group each independently reviewable change with its
+tests. Include callers, shared contracts and generated outputs where relevant.
+Order prerequisites first, breaking ties among ready steps by their primary
+repository-relative path. Add explicit dependencies for shared writes, generated
+artifacts and reads that need another step's changes.
 
-For the final decision only, call `question` with one single-choice question.
+Use this exact Markdown layout after any worktree header. Keep the English
+headings and field labels in order. Write the content in the user's language.
+Replace placeholders, use `none` for empty values and repeat the S1 block for
+each step. Do not wrap the proposal in a code fence, write a file or emit JSON.
+
+```markdown
+# RFC: <title>
+
+## Summary
+<outcome>
+
+## Problem
+<current behavior and cause>
+
+## Scope
+### Included
+- <change>
+
+### Excluded
+- <boundary>
+
+## Decisions
+- D1. <choice and reason>
+
+## Invariants
+- I1. <property that must hold>
+
+## Acceptance criteria
+- AC1. <observable result>
+
+## Execution plan
+### S1. <title>
+
+**Depends on:** none
+**Decisions:** D1
+**Invariants:** I1
+**Acceptance:** AC1
+
+#### Context
+<verified files, symbols, callers and contracts>
+
+#### Write scope
+- <one exact repository-relative path per line, including new files>
+
+#### Changes
+1. <specific behavior and implementation>
+
+#### Edge cases
+- <input or failure and expected handling>
+
+#### Verification
+- <check or command and expected result>
+
+## Integration verification
+- <cross-step checks, criteria and expected results>
+
+## Delivery
+<project rules and user limits, including local-only requests>
+```
+
+Before asking for approval, check the whole proposal silently. Fix missing
+sections, duplicate IDs and gaps in each sequence (D, I, AC, S). Separate
+multiple IDs with commas. Resolve each reference; dependencies
+must point to earlier steps. Check paths against the checkout, distinguish new
+files from existing ones, and account for every conflicting write. Each step
+needs a write scope and a check. Cover every AC in a step or integration check.
+Resolve outstanding design choices with the user before presenting the RFC.
+Repeat these checks after revisions.
+
+Present the full proposal as visible Markdown immediately before calling
+`question` in the same response. For the final decision use one single-choice question.
 Use the exact header `RFC approval` and labels `Implement`, `Discuss`, `Cancel`
 in that order. Ask whether to implement the proposal above. Use the user's
-language for the proposal, question and descriptions.
+language for the question and descriptions.
 
 - Implement: briefly acknowledge approval and end the turn. Relay switches agents.
 - Discuss or requested changes: resolve the feedback, then present the updated

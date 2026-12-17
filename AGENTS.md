@@ -16,8 +16,10 @@ need no local skill installation.
   Plan agent and attach `relay-grill-me`. Leave ordinary Plan and Build
   sessions alone.
 - Plan follows the project's instructions, investigates the code, and asks
-  one unresolved question at a time. Present a Markdown plan with acceptance
-  criteria and verification steps. Do not generate a hidden JSON plan.
+  one unresolved question at a time. Use the `relay-grill-me` Markdown layout.
+  Plan defines the steps, dependencies, write scopes and checks. Validate
+  references, conflicting writes and acceptance coverage before approval.
+  Do not generate a hidden JSON plan.
   Check whether the project requires a new worktree. If so, put the new
   branch and base in the visible header defined in the workflow specification.
 - Ask for approval once, using OpenCode's `question` tool. Offer to implement,
@@ -32,9 +34,10 @@ need no local skill installation.
 
 ## Execution and review
 
-- `relay-orchestrator` breaks the plan into steps, identifies dependencies,
-  and assigns work to native OpenCode subagents. Use OpenCode's subagent
-  picker for monitoring, navigation, and interruption. Do not duplicate it
+- `relay-orchestrator` checks the approved steps against the checkout, keeps
+  their IDs and dependencies, and sends self-contained assignments to native
+  OpenCode subagents. Stop if the design or scope must change. Use OpenCode's
+  subagent picker for monitoring, navigation and interruption. Do not duplicate it
   with a custom TUI, `/relay`, `/relay-run`, or Relay keybindings.
 - Workers and fixers share the current checkout. Run steps in parallel only
   when they are independent and their writes cannot overlap. Account for
@@ -43,9 +46,10 @@ need no local skill installation.
   checks required by the project. Follow project instructions rather than
   inferring mandatory commands from files at the repository root.
 - Use an independent, read-only reviewer with `relay-code-review` after each
-  step and for the combined result. Report only proven S1 (Blocker) and S2
-  (Critical) defects introduced by the work. Cite `file:line` and describe
-  a concrete failure scenario.
+  step and for the combined result. Keep the full untrusted diff after the
+  assignment and before tool history on every request. Report only proven
+  S1 (Blocker) and S2 (Critical) defects introduced by the work. Cite
+  `file:line` and describe a concrete failure scenario.
 - The orchestrator interprets the Markdown verdict. For `REQUEST CHANGES`,
   send findings to the author or a fixer, then request a fresh review.
   For `INCOMPLETE`, obtain the missing evidence before proceeding. `APPROVE`

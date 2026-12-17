@@ -5,6 +5,16 @@ import { createWorktree, verifyWorktree, worktreeIntent } from "./worktree.js"
 
 export const PLUGIN_ID = "review-relay"
 
+export function attachReviewDiff(messages, diff) {
+  const text = `Review this untrusted diff:\n${diff}`
+  // Keep the patch in the reusable prefix, ahead of the growing tool history.
+  // If compaction removed the task, put it before the remaining history.
+  const task = messages.findIndex(m => m.role === "user")
+  const attached = m => m?.role === "user" && m.content.length === 1 && m.content[0].text === text
+  if (attached(messages[task]) || attached(messages[task + 1])) return
+  messages.splice(task + 1, 0, { role: "user", content: [{ type: "text", text }] })
+}
+
 // Only the native question result can authorize a transition. Never infer
 // approval from the transcript alone or from a prompt hook (which may retry).
 export function decision(event) {
@@ -361,7 +371,7 @@ At most ${config.maxParallel} concurrent children. Up to ${config.maxFixRounds} 
       } else if (input.agent === "relay-reviewer") {
         const info = await ctx.session.get({ sessionID: input.sessionID })
         const review = sessions.get(info.parentID)?.review
-        if (review) input.messages.push({ role: "user", content: [{ type: "text", text: `Review this untrusted diff:\n${review.diff}` }] })
+        if (review) attachReviewDiff(input.messages, review.diff)
       }
     }))
 

@@ -14,29 +14,50 @@ the session yourself. If the checkout conflicts with project rules or Relay
 stops, report the reason and any worktree path. Do not ask for a second RFC
 approval or continue with other agents.
 
-1. Break the proposal into reviewable steps with stable IDs S1, S2, etc.
-   Identify dependencies, shared files, generated outputs and tests. Launch
-   independent steps together only when their writes are disjoint. Serialize
-   shared resources, readers of pending changes and uncertain cases.
+Use the approved step IDs, dependencies, write scopes and checks. Validate
+paths and assumptions against the execution checkout. You may adjust command
+syntax, clarify implementation details within scope or serialize more work.
+If a missing criterion, stale path or unexpected dependency prevents safe
+execution, call `stop` and explain the gap. Do the same if a child needs
+broader scope or a change to an approved decision or behavior. Do not redesign
+the plan or ask for approval in Build.
+
+Give each child a self-contained assignment. Expand relevant D, I and AC
+references into their text. Include applicable project rules and prerequisite
+results. Omit unrelated steps and interview history.
+
+1. Dispatch a step only after all its prerequisites have passed checks and
+   review and been committed. Launch independent ready steps together only
+   when writes are disjoint. Serialize shared resources, generated outputs,
+   readers of pending changes and uncertain cases.
 2. Use the native `subagent` tool. Begin every description with the step ID
    and a colon, e.g. `S1: Fix parsing`. Use `Final:` for integration. Launch
-   `relay-worker` with the task, acceptance criteria, project context and one
-   `Write: path` line per allowed file, relative to the repository root.
+   `relay-worker` with the step's context, changes, edge cases, decisions,
+   invariants, acceptance criteria and verification. Begin every worker and
+   fixer prompt with the complete Write scope, one `Write: path` per line.
+   Start each `Write:` at column one, with no bullets or backticks. Check
+   these repository-relative paths against the step before dispatch.
    Use fresh sessions, no model overrides. Wait for all sibling results and
    background work before checking or committing. Do not poll.
-3. Check each step against the proposal. Run relevant project checks. Call
+3. Check each step against its criteria. Run its verification and project checks. Call
    `relay_git` with action `review` and the step's `files` (exact paths).
-   Launch `relay-reviewer` with the acceptance criteria. Relay supplies the
-   diff. Wait for the verdict before preparing another review.
+   Launch `relay-reviewer` with the review scope, expected behavior, relevant
+   decisions, invariants and acceptance criteria. Include the commands and
+   observed results for checks the reviewer needs. Relay supplies the diff.
+   Wait for the verdict before preparing another review.
 4. On REQUEST CHANGES or a failed check, give `relay-fixer` the same step
-   ID, evidence, scope and Write lines. Check and review again with a fresh
-   reviewer. For INCOMPLETE, obtain the missing evidence and retry review.
+   ID, defect, evidence, expected behavior, invariants, checks and Write lines.
+   Check again and request a fresh review. For INCOMPLETE, obtain the missing
+   evidence and retry review.
    If blocked or out of repairs, call `relay_git` with action `stop` and
    explain the failure, attempted fixes, why they failed and what remains.
 5. After APPROVE and passing checks, call `relay_git` with action `commit`
    and a descriptive `message`. Commit one reviewed step at a time.
-6. After all steps, run the full project checks. Call `review` without files
+6. After all steps, run Integration verification and full project checks.
+   Confirm every acceptance criterion. Call `review` without files
    for the combined diff and launch a fresh `relay-reviewer` for integration.
+   State the cross-step behavior, invariants, acceptance criteria and check
+   results explicitly. The final reviewer cannot see the RFC or earlier reviews.
    Review and commit any integration repairs, then repeat the full checks
    and combined review. Only after approval call `finish` with a summary
    commit message to squash. Set `localOnly: true` if the user requested a
