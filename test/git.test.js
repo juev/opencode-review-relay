@@ -67,3 +67,23 @@ test("a stale review or an intervening commit cannot authorize a write", async t
   await assert.rejects(run.record(integration, "No"), /outside Relay/)
   assert.equal(git("log", "-3", "--format=%s"), "external\nTwo\nOne")
 })
+
+test("recover a committed step or squash from the last pre-write checkpoint without replay", async t => {
+  const { cwd, git, write } = fixture(t)
+  let run = await beginGit(cwd)
+  const base = git("rev-parse", "HEAD")
+  for (const file of ["owned", "new"]) {
+    write(file, "changed")
+    const saved = run.checkpoint(new Map([[file, file]]))
+    let intent
+    await run.record({ ...await run.review([file]), step: file }, file, op => { intent = op })
+    run = await beginGit(cwd, undefined, saved, intent)
+    assert.equal(run.recovered, "commit")
+    assert.equal(run.checkpoint(new Map()).commits.at(-1).step, file)
+  }
+  const saved = run.checkpoint(new Map())
+  let intent
+  await run.record(await run.review(), "finish", op => { intent = op })
+  assert.equal((await beginGit(cwd, undefined, saved, intent)).recovered, "finish")
+  assert.equal(git("rev-parse", "HEAD^"), base)
+})

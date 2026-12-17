@@ -65,7 +65,7 @@ plugin. The target checks the project and directory before resuming Build.
 Only that checkout records the baseline at `relay_git start`. Repeated move
 events cannot launch the proposal again.
 
-A failed transfer, unexpected move or `stop` ends the run. Relay reports the
+A failed transfer ends the handoff. An unexpected move pauses Build. Relay reports the
 cause and any known worktree path. The rest of the turn has no tools; the
 next delivered user prompt restores ordinary tools. A reload or a manual
 move cannot recover approval from history. OpenCode may still apply a queued
@@ -73,14 +73,49 @@ move after cancellation. Relay interrupts that turn and reports the target.
 The first manual move to the same target can trigger the same guard if
 OpenCode never delivered the cancelled move.
 
-## Reload during Build
+## Pause and recovery
+
+Relay saves an approved Build in OpenCode plugin storage under
+`runs/<projectID>/<checkout hash>`. Each checkout has one slot. A unique run
+ID distinguishes successive RFCs. A temporary lock under
+`~/.cache/opencode-review-relay` coordinates servers using the same home.
+Only the process holding that lock can change a slot. After a crash another
+process can reclaim the lock if the old PID no longer exists.
+
+Relay records assignments before dispatch, pending edits after writer tools,
+and Git progress before and after ref changes. The checkpoint includes the
+original request and approved proposal. A pause has no expiration. A successful
+`finish` or confirmed cancellation removes the record, including the plan.
+
+In the execution checkout, `/rfc status` shows the recorded and pending work.
+`/rfc resume` asks for confirmation in the same or a new idle parent session.
+The answer applies to that checkpoint only. A second owner cannot resume it.
+`/rfc cancel` asks before interrupting the run and removing the checkpoint.
+It preserves the worktree, edits and commits. A new task in an occupied checkout
+offers to resume, cancel and start over, or go back.
+
+An interrupted parent pauses. An early return without background work or a
+transient provider failure schedules a continuation after 1, 2, then 4 seconds
+or the provider's longer retry delay. After three retries without progress,
+Relay pauses. Successful child completion or a step commit resets this count.
+A failed child gets a fresh session. Retrying the same failed writer assignment
+does not spend a repair round. Explicit resume resets technical retries only.
+
+Before a step commit, Relay journals the parent, step, paths, patch digest and
+unique reflog marker. Before squash it records the expected replacement SHA.
+On resume it checks the actual result against the journal. A verified commit
+counts once. A verified squash closes the RFC without another rewrite or
+publication. An unchanged tip requires fresh verification. Ambiguous history
+or edits outside the checkpoint prevent execution.
+
+## Automatic reload during Build
 
 Only an approved Build can transfer to a replacement plugin. Plan, approval
 and the worktree move still require the original instance. A server restart,
 an old transcript or a stored checkpoint alone cannot authorize execution.
 
 1. On unload, Relay blocks new dispatches and waits for any running
-   `relay_git` action. A completed `finish`, cancellation or `stop` ends
+   `relay_git` action. A completed `finish` or confirmed cancellation ends
    the run. Relay interrupts active children and waits for them to stop.
    An unconfirmed launch or outstanding background shell prevents recovery.
 2. Relay writes a checkpoint to OpenCode plugin storage. It includes the
@@ -89,15 +124,15 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    the Git root, common directory, branch, original base, step IDs and SHAs,
    protected paths and file metadata for pending assignments.
 3. One replacement at the same location can claim the checkpoint within
-   30 seconds in the same process. It consumes the record and checks its
+   30 seconds in the same process. It consumes the live ticket and checks the record's
    digest, session and selected orchestrator model. The checkout stays
    reserved throughout the transfer. The stricter of the previous and
    current limits applies.
 4. Build receives a continuation in the same session. Only `relay_git start`
-   and `stop` are available until verification succeeds. `start` checks
+   is available until verification succeeds. `start` checks
    the saved checkout, branch, HEAD, full parent chain and outstanding edits.
    It keeps the original baseline. If the run had not reached `start`, the
-   usual first-start checks apply. On a mismatch Relay stops without
+   usual first-start checks apply. On a mismatch Relay pauses without
    changing Git.
 5. Build continues from the first unfinished step. It checks partial work
    before assigning more changes. It repeats checks and review for pending
@@ -111,7 +146,7 @@ execution checkout and keeps their IDs, dependencies, write scopes and checks.
 A step becomes ready once each prerequisite has passed checks and review and
 been committed. Build may serialize more work or adjust command syntax. If a
 missing requirement or stale path prevents safe execution, or a change to the
-design or scope is necessary, Build stops and explains the conflict.
+design or scope is necessary, Build explains the conflict and asks to pause.
 `roles.orchestrator` can override the model for the run. When the run ends,
 Relay restores the previous model and variant if the session still uses the
 orchestrator's provider, model and variant. A manual change to any of these
@@ -174,13 +209,12 @@ Only the active Build orchestrator can call `relay_git`. It uses these actions:
    request. Build then reports the result without pushing or publishing.
    Otherwise Build follows project rules and the user's instructions. RFC
    approval alone does not authorize publication.
-6. On cancellation or a blocker, `stop` requires a nonblank `reason`.
-   A missing or blank reason leaves the run active. A successful stop returns
-   the reason and checkout path and leaves the work in place. Report both
-   along with attempted repairs and remaining issues. Check the last allowed
-   fix and request fresh review if checks pass. The default budget allows five repairs for
-   each step and five for integration. Reusing an existing step ID for more
-   work counts as a repair.
+For a blocker, Build asks a question with the header `RFC blocked`. Relay
+pauses after the question. Report the reason, checkout path, attempted
+repairs and remaining issues. Check the last allowed
+fix and request fresh review if checks pass. The default budget allows five
+repairs per step and five for integration. Reusing an existing step ID for more
+work counts as a repair unless retrying a failed assignment.
 
 Relay never runs a configured list of shell checks. Build runs the approved
 checks and those required by the project, then evaluates results. The runtime

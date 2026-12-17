@@ -155,20 +155,50 @@ def respond(req):
         ordinary.append(model)
         return 'Independent turn'
     assert 'PROJECT_RELAY_RULE' in history
+    if mode == 'default' and 'Relay reloaded.' in history:
+        assert 'relay_git' in tools
+        if not n:
+            return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
+        assert 'Root:' in str(replies[-1])
+        return 'RESUMED_IN_NEW_SESSION'
     if 'Yes, proceed' in history:
         assert model == 'plan-test'
         if n:
-            assert 'Stopped. Reason: S1 needs an unapproved file' in str(replies[-1])
-            assert 'Worktree:' in str(replies[-1])
+            assert 'Root:' in str(replies[-1])
             assert 'Relay finished.' not in history
-            assert not tools, tools
-            return 'STOPPED_WITH_CAUSE'
+            return 'RETRIED_BUILD' if 'Build returned before finish' in history else 'PREMATURE_RETURN'
         if 'You are the orchestrator.' in system:
             assert 'relay_git' in tools and 'Up to 5 repairs' in system
-            return {'tool_calls': [tool('relay_git', {'action': 'stop', 'reason': 'S1 needs an unapproved file'})]}
+            return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
         return 'RFC approved.'
     completed = sum(str(m['content']).count('<background-result kind="subagent"')
                     for m in req['messages'] if m['role'] == 'user')
+    if mode == 'resumable' and model in ('plan-test', 'orchestrator-test'):
+        if n in (13, 14):
+            if n == 13 and 'Relay reloaded.' in history:
+                assert tools == {'relay_git'}
+                return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
+            assert run('git', 'rev-parse', 'HEAD~2').stdout == base
+            (root.parent/f'busy-{n}').touch()
+            assert resumed_generation.wait(20)
+            return None
+        if 'Relay reloaded.' in history:
+            assert 'Recorded steps' in history and 's1' in history and 's2' in history
+            if n == 0:
+                assert tools == {'relay_git'}
+                return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
+            if n == 1:
+                assert 'Root:' in str(replies[-1])
+                return {'tool_calls': [tool('relay_git', {'action': 'review'})]}
+            if n == 2:
+                return {'tool_calls': [child('reviewer', 'Final', 'Check for correct output')]}
+            if n == 3:
+                if not completed:
+                    return 'Waiting for child'
+                assert 'APPROVE' in history
+                return {'tool_calls': [tool('relay_git', {'action': 'finish', 'message': 'Correct both outputs'})]}
+            assert n == 4 and 'Relay finished.' in str(replies[-1])
+            return 'RESUMED_AND_FINISHED'
     if mode == 'reload' and (model == 'orchestrator-test' or n == 27):
         finished = sum(str(m['content']).count(marker) for m in req['messages'] if m['role'] == 'user'
                        for marker in ('WRITER_DONE', 'APPROVE'))
@@ -273,7 +303,7 @@ def guarded(req):
         return 'Fixture failed'
 
 
-for mode in ('reload', 'in-place', 'worktree', 'local-only', 'default'):
+for mode in ('resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
     errors, reviews, ordinary = [], [], []
     with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
         config = plugin['package'] if mode == 'default' else plugin
@@ -302,8 +332,10 @@ for mode in ('reload', 'in-place', 'worktree', 'local-only', 'default'):
             run('git', 'add', 'personal')
             (root/'personal').write_text('unstaged\n')
         base = run('git', 'rev-parse', 'HEAD').stdout
+        resumed_generation = threading.Event()
         with probe['opencode'](root, env) as url:
             driver = run('node', ROOT/'drive-opencode.mjs', url, root, mode, check=False, timeout=85)
+            resumed_generation.set()
         if driver.returncode or errors:
             print(mode, errors[:3], driver.stderr[:4000], (root.parent/'opencode.log').read_text()[-1000:])
         assert not errors and driver.returncode == 0
@@ -312,9 +344,18 @@ for mode in ('reload', 'in-place', 'worktree', 'local-only', 'default'):
             assert len(ordinary) == 2
             assert run('git', 'status', '--porcelain').stdout == ''
             assert run('git', 'rev-parse', 'HEAD').stdout == base
-            print('Default configuration, free-text approval, tool-free stop report and Build handoff passed')
+            with probe['opencode'](root, env) as url:
+                resumed = run('node', ROOT/'drive-opencode.mjs', url, root, 'restart', check=False, timeout=85)
+            assert not errors and resumed.returncode == 0, (errors[:2], resumed.stderr[:2000])
+            print('Free-text approval, automatic continuation, restart, new-session resume and cancellation passed')
             continue
-        assert len(ordinary) == 4
+        if mode == 'resumable':
+            assert len(ordinary) == 3
+            with probe['opencode'](root, env) as url:
+                resumed = run('node', ROOT/'drive-opencode.mjs', url, root, 'complete', check=False, timeout=85)
+            assert not errors and resumed.returncode == 0, (errors[:2], resumed.stderr[:2000])
+        else:
+            assert len(ordinary) == 4
         if mode == 'reload':
             assert len(reviews) == 6 and str(reviews[-1][-1]['content']).count('+correct') == 5
             assert run('git', 'rev-parse', 'HEAD^').stdout == base

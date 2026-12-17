@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -51,6 +51,29 @@ async function assertInPlace(sessionID) {
   assert.equal((await session.get({ sessionID }, call)).location.directory, directory)
   assert.deepEqual(worktrees(), [directory])
 }
+async function control(sessionID, text, action, expected) {
+  await session.command({ sessionID, name: "rfc", text }, call)
+  const form = await until(async () => (await session.form.list({ sessionID }, call))[0], text)
+  assert.match(form.fields[0].description, expected)
+  await session.form.reply({ sessionID, formID: form.id, answer: { action } }, call)
+}
+if (mode === "complete") {
+  const id = await create("build")
+  await control(id, "resume", "resume", /Recorded: s1, s2/)
+  await until(async () => JSON.stringify(await client.message.list({ sessionID: id }, call)).includes("RESUMED_AND_FINISHED"), "finish")
+  await wait(id)
+  await control(id, "status", "back", /No unfinished/)
+  process.exit(0)
+}
+if (mode === "restart") {
+  const id = await create("build")
+  await control(id, "resume", "resume", /Paused/)
+  await until(async () => JSON.stringify(await client.message.list({ sessionID: id }, call)).includes("RESUMED_IN_NEW_SESSION"), "resume")
+  await wait(id)
+  await control(id, "cancel", "cancel", /Running/)
+  await control(id, "status", "back", /No unfinished/)
+  process.exit(0)
+}
 const ordinary = await create("plan")
 await session.prompt({ sessionID: ordinary, text: "Ordinary planning" }, call)
 await wait(ordinary)
@@ -67,6 +90,16 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     assert.equal(await agent(sessionID), "plan")
     await assertInPlace(sessionID)
     await session.form.reply({ sessionID, formID: form.id, answer: { q0: answer } }, call)
+    if (mode === "resumable" && answer === "Implement") {
+      for (const phase of [13, 14]) {
+        await until(() => existsSync(`${directory}/../busy-${phase}`), `interrupt ${phase}`, 25000)
+        await session.interrupt({ sessionID, resume: false }, call)
+        await wait(sessionID)
+        await control(sessionID, "status", "back", /Paused:.*interrupted/)
+        if (phase === 13) await control(sessionID, "resume", "resume", /Recorded: s1, s2/)
+      }
+      continue
+    }
     await wait(sessionID)
     if (answer === "Cancel" || answer === "Discuss") {
       assert.equal(await agent(sessionID), "plan")
@@ -78,7 +111,7 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
       await assertInPlace(sessionID)
       continue
     }
-    const report = mode === "default" ? "STOPPED_WITH_CAUSE" : "RFC_COMPLETE"
+    const report = mode === "default" ? "RETRIED_BUILD" : "RFC_COMPLETE"
     if (mode === "reload") {
       await until(async () => {
         const history = JSON.stringify(await messages())
@@ -117,6 +150,12 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     for (const child of children) assert.equal(child.location.directory, result.location.directory)
     if (mode !== "default") assert.equal(result.model?.id, "plan-test")
     if (mode === "local-only") assert.deepEqual(result.model, original)
+    if (mode === "default") {
+      await control(sessionID, "status", "back", /Running/)
+      await until(async () => JSON.stringify(await messages()).split("RETRIED_BUILD").length >= 4, "retry limit")
+      await wait(sessionID)
+      await control(sessionID, "status", "back", /Three automatic retries/)
+    }
     await session.prompt({ sessionID, text: "Ordinary Build" }, call)
     await wait(sessionID)
   } catch (error) {

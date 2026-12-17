@@ -34,13 +34,15 @@ need no local skill installation.
 
 ## Execution and review
 
-- On plugin reload, resume only an approved Build through the live transfer
-  in the same server process. Verify the original checkout and step history,
-  preserve repair limits and require fresh review for pending work. Never
-  infer approval from Git, a transcript or a stored checkpoint alone.
+- Automatically resume an approved Build on plugin reload only through a
+  live transfer in the same server process. After interruption or restart,
+  require explicit `/rfc resume` confirmation in the execution checkout.
+  Verify the checkout and step history, preserve limits and repeat pending
+  reviews. Never infer approval from Git, history or a checkpoint alone.
+  Delete the checkpoint after finish or confirmed `/rfc cancel`.
 - `relay-orchestrator` checks the approved steps against the checkout, keeps
   their IDs and dependencies, and sends self-contained assignments to native
-  OpenCode subagents. Stop if the design or scope must change. Use OpenCode's
+  OpenCode subagents. Pause if the design or scope must change. Use OpenCode's
   subagent picker for monitoring, navigation and interruption. Do not duplicate it
   with a custom TUI, `/relay`, `/relay-run`, or Relay keybindings.
 - Workers and fixers share the current checkout. Run steps in parallel only
@@ -59,7 +61,7 @@ need no local skill installation.
   For `INCOMPLETE`, obtain the missing evidence before proceeding. `APPROVE`
   does not replace checking the plan's acceptance criteria.
 - Default `maxFixRounds` to 5 per step and separately for integration review.
-  If blockers remain after the last round, stop and preserve the work.
+  If blockers remain after the last round, pause and preserve the work.
   Explain what failed, what was tried, why it did not resolve the problem,
   and which issues remain open.
 

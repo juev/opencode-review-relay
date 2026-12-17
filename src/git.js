@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process"
+import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { lstatSync } from "node:fs"
 import { lstat } from "node:fs/promises"
 import { join, posix } from "node:path"
 
 const exec = promisify(execFile)
+const digest = text => createHash("sha256").update(text).digest("hex")
 
 export function filePath(path) {
   if (typeof path !== "string" || !path || path === "." || path.startsWith("/") ||
@@ -17,11 +19,13 @@ export function filePath(path) {
 
 // Keep a list of the paths we must leave alone, not a copy of the user's tree.
 // The commit chain begins at execution, never while the user is planning.
-export async function beginGit(directory, authorize = async () => {}, saved) {
+export async function beginGit(directory, authorize = async () => {}, saved, intent) {
   let cwd = directory
+  let marker
   const git = async (...args) => {
     await authorize(args)
-    return (await exec("git", ["--literal-pathspecs", ...args], { cwd, maxBuffer: 32 * 1024 * 1024 })).stdout
+    const env = marker ? { ...process.env, GIT_REFLOG_ACTION: marker } : process.env
+    return (await exec("git", ["--literal-pathspecs", ...args], { cwd, env, maxBuffer: 32 * 1024 * 1024 })).stdout
   }
   cwd = (await git("rev-parse", "--show-toplevel")).trimEnd()
   const head = async () => (await git("rev-parse", "--verify", "HEAD")).trim()
@@ -30,7 +34,8 @@ export async function beginGit(directory, authorize = async () => {}, saved) {
   let tip = await head()
   const ref = await branch()
   const base = saved?.base ?? tip
-  const commits = saved?.commits ?? []
+  const commits = saved?.commits.slice() ?? []
+  let recovered
 
   async function changes() {
     const raw = await git("status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all")
@@ -59,7 +64,7 @@ export async function beginGit(directory, authorize = async () => {}, saved) {
       }
     }
   }
-  const flags = ["--no-ext-diff", "--no-textconv", "--binary", "--no-renames"]
+  const flags = ["--no-ext-diff", "--no-textconv", "--binary", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"]
 
   // Detect replacements, deletions and edits during the handoff, including
   // new files that are not in Git yet. Never follow a link supplied by a writer.
@@ -72,15 +77,33 @@ export async function beginGit(directory, authorize = async () => {}, saved) {
   }
   function checkpoint(owners) {
     const pending = [...owners.keys()].map(file => [file, fingerprint(file)])
-    return { root: cwd, common, ref, base, commits, initial: [...initial], pending }
+    return { root: cwd, common, ref, base, commits: commits.slice(), initial: [...initial], pending }
   }
   if (saved) {
-    if (cwd !== saved.root || common !== saved.common || ref !== saved.ref ||
-        tip !== (commits.at(-1)?.sha ?? base)) {
+    const before = commits.at(-1)?.sha ?? base
+    if (cwd !== saved.root || common !== saved.common || ref !== saved.ref) {
       throw new Error("Checkout, branch or HEAD changed during Relay reload")
     }
+    if (intent && intent.tip !== before) throw new Error("Invalid pending Git operation")
+    if (intent?.replacement === tip) {
+      if ((await git("show", "-s", "--format=%P", tip)).trim() !== base ||
+          await git("diff", ...flags, before, tip, "--")) throw new Error("Unexpected squash result")
+      recovered = "finish"
+    } else if (tip !== before) {
+      if (!intent?.files || (await git("show", "-s", "--format=%P", tip)).trim() !== before ||
+          !(await git("reflog", "-1", "--format=%gs", "HEAD")).startsWith(`${intent.marker}: `)) {
+        throw new Error("Checkout, branch or HEAD changed during Relay reload")
+      }
+      const paths = (await git("diff", "--name-only", "--no-renames", "-z", before, tip, "--")).split("\0").filter(Boolean)
+      let patch = ""
+      for (const file of intent.files) patch += await git("diff", ...flags, before, tip, "--", filePath(file))
+      if (paths.length !== intent.files.length || paths.some(file => !intent.files.includes(file)) ||
+          digest(patch) !== intent.hash) throw new Error("Unexpected interrupted commit")
+      commits.push({ step: intent.step, sha: tip })
+      recovered = "commit"
+    }
     if (commits.length) {
-      const history = await git("rev-list", "--reverse", "--parents", `${base}..${tip}`, "--")
+      const history = await git("rev-list", "--reverse", "--parents", `${base}..${commits.at(-1).sha}`, "--")
       const expected = commits.map(({ sha }, i) => `${sha} ${commits[i - 1]?.sha ?? base}\n`).join("")
       if (history !== expected) throw new Error("Relay step history changed during reload")
     }
@@ -132,11 +155,14 @@ export async function beginGit(directory, authorize = async () => {}, saved) {
     return { files, added, tip, diff }
   }
 
-  async function record(candidate, message) {
+  async function record(candidate, message, journal = async () => {}) {
     if (!message?.trim()) throw new Error("Supply a commit message")
     const { files, added, diff } = await review(candidate.files)
     if (candidate.tip !== tip || candidate.diff !== diff) throw new Error("Changes since review; request a fresh review")
     if (files) {
+      marker = `relay-${randomUUID()}`
+      await journal({ tip, step: candidate.step, files, marker, hash: digest(diff) })
+      await checkTip()
       if (added.length) await git("add", "--intent-to-add", "--", ...added)
       // --only excludes even unrelated changes already in the real index.
       await git("commit", "--only", "-m", message, "--", ...files)
@@ -152,11 +178,12 @@ export async function beginGit(directory, authorize = async () => {}, saved) {
       // The tree is identical. A conditional ref update preserves the real
       // index and worktree, and cannot squash an intervening commit.
       const replacement = (await git("commit-tree", `${tip}^{tree}`, "-p", base, "-m", message)).trim()
+      await journal({ tip, replacement })
       await checkTip()
       await git("update-ref", "-m", "Relay: squash reviewed RFC", ref, replacement, tip)
       tip = replacement
     }
     return tip
   }
-  return { root: cwd, initial: [...initial], key, available, review, record, checkpoint }
+  return { root: cwd, initial: [...initial], key, available, review, record, checkpoint, recovered, tip }
 }

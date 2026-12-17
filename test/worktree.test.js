@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setImmediate } from "node:timers/promises"
 import { definition } from "../src/plugin.js"
+import { lockCheckout } from "../src/reload.js"
 import { worktreeIntent } from "../src/worktree.js"
 
 const branch = "macos/chat-corrections"
@@ -96,6 +97,7 @@ async function fixture(t, options = {}) {
   const { info, messages } = state(sessionID)
   const notifications = []
   const storage = new Map()
+  const forms = []
   const interrupts = []
   const created = []
   const moved = Promise.withResolvers()
@@ -104,6 +106,11 @@ async function fixture(t, options = {}) {
     for (const instance of instances) instance.events?.enqueue({ type, data: { sessionID, ...data } })
   }
   const session = {
+    form: { async create(input) {
+      const form = { ...input, id: `form-${forms.length}` }
+      forms.push(form)
+      return form
+    } },
     async get({ sessionID }) {
       if (options.getError) throw options.getError
       return state(sessionID).info
@@ -184,6 +191,19 @@ async function fixture(t, options = {}) {
     const call = { agent: "build", sessionID, signal: new AbortController().signal }
     return {
       hooks, dispose: instance.dispose,
+      async control(text, action, id = sessionID) {
+        await hooks.rfc({ sessionID: id, prompt: { text } })
+        const form = forms.at(-1)
+        if (action) {
+          assert.ok(form.fields[0].options.some(o => o.value === action))
+          emit("form.replied", { sessionID: id, id: form.id, answer: { action } })
+          await setImmediate()
+        }
+        return form
+      },
+      async pause(question = "User decision required") {
+        await hooks["execute.after"]({ ...call, tool: "question", input: { questions: [{ header: "RFC blocked", question }] } })
+      },
       git: (action, input) => hooks.relay_git({ action, ...input }, call),
       async child(agent, step, file, running = false) {
         const id = `${agent}-${step}`
@@ -220,6 +240,125 @@ async function fixture(t, options = {}) {
     notifications, interrupts, move: session.move, moved: moved.promise, notified: notified.promise, sessionID, projectID, git }
 }
 
+test("manual interruption preserves pending edits, requires confirmation and only one session can resume", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output")
+  writeFileSync(join(f.directory, "output"), "partial")
+  f.emit("session.execution.interrupted")
+  await setImmediate()
+  await f.source.dispose()
+  const next = await f.load(f.directory)
+  const status = await next.control("status")
+  assert.match(status.fields[0].description, /Paused:.*interrupted/)
+  assert.match(status.fields[0].description, /Pending: output/)
+  await next.control("Fix something else", "back")
+  await assert.rejects(next.git("start"), /No approved/)
+  const a = await next.control("resume")
+  const b = await next.control("resume", undefined, "new")
+  for (const { id, sessionID } of [a, b]) f.emit("form.replied", { id, sessionID, answer: { action: "resume" } })
+  await setImmediate()
+  const resumed = f.notifications.filter(n => n.description === "Relay · Resume RFC")
+  assert.equal(resumed.length, 1)
+  assert.ok(resumed[0].text.includes("output"))
+  await next.hooks.relay_git({ action: "start" }, { agent: "build", sessionID: resumed[0].sessionID, signal: new AbortController().signal })
+  await next.control("cancel", "back")
+  assert.equal(f.storage.size, 1)
+  await next.control("cancel", "cancel")
+  assert.equal(f.storage.size, 0)
+  assert.match((await next.control("resume")).fields[0].description, /No unfinished/)
+  assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? output")
+})
+
+test("an old cancellation form cannot remove a new run or a different checkout owner's lock", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nFirst")
+  await f.notified
+  const stale = await f.source.control("cancel")
+  assert.throws(() => lockCheckout(f.directory), /claim checkout/)
+  await f.source.control("cancel", "cancel")
+  await f.approve("## Plan\nSecond", "Implement", "second")
+  await setImmediate()
+  f.emit("form.replied", { id: stale.id, answer: { action: "cancel" } })
+  await setImmediate()
+  assert.equal(f.storage.size, 1)
+  assert.ok([...f.storage.values()][0].includes("Second"))
+  assert.throws(() => lockCheckout(f.directory), /claim checkout/)
+  await f.source.control("cancel", "cancel")
+  assert.equal(f.storage.size, 0)
+})
+
+test("an unreadable checkpoint never executes and requires confirmed cancellation to clear", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nFirst")
+  await f.notified
+  await f.source.pause()
+  f.storage.set([...f.storage.keys()][0], "{}")
+  await assert.rejects(f.source.control("resume"), /Unreadable/)
+  await f.source.control("cancel", "back")
+  assert.equal(f.storage.size, 1)
+  await f.source.control("cancel", "cancel")
+  assert.equal(f.storage.size, 0)
+  await assert.rejects(f.source.git("start"), /No approved/)
+})
+
+test("a child admitted after cancellation is interrupted and cannot restore the checkpoint", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  const event = { sessionID: f.sessionID, tool: "subagent", id: "launch", agent: "build",
+    input: { agent: "relay-worker", description: "S1: write", prompt: "Write: output" } }
+  await f.source.hooks["execute.before"](event)
+  await f.source.control("cancel", "cancel")
+  await f.source.hooks["execute.after"]({ ...event, result: { output: { sessionID: "late" } } })
+  assert.deepEqual(f.interrupts.at(-1), { sessionID: "late", resume: false })
+  assert.equal(f.storage.size, 0)
+})
+
+test("a failed worker can retry without consuming repairs and a failed reviewer cannot authorize a commit", async t => {
+  const f = await fixture(t, { maxFixRounds: 0 })
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  f.emit("session.execution.failed", { sessionID: "relay-worker-S1" })
+  await setImmediate()
+  await f.source.child("relay-worker", "S1", "output")
+  writeFileSync(join(f.directory, "output"), "fixed")
+  await f.source.git("review", { files: ["output"] })
+  await f.source.child("relay-reviewer", "S1", undefined, true)
+  f.emit("session.execution.failed", { sessionID: "relay-reviewer-S1" })
+  await setImmediate()
+  await assert.rejects(f.source.git("commit", { message: "S1" }), /independent review/)
+  await f.source.child("relay-reviewer", "S1")
+  await f.source.control("cancel", "cancel")
+})
+
+test("transient provider failures back off; a manual interrupt cancels a queued retry", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  f.emit("session.execution.failed", { error: { status: 429, retryAfterMs: 2000 } })
+  await setImmediate()
+  t.mock.timers.tick(1999)
+  await setImmediate()
+  assert.equal(f.notifications.length, 1)
+  t.mock.timers.tick(1)
+  await setImmediate()
+  assert.equal(f.notifications.at(-1).description, "Relay · Continue RFC")
+  f.emit("session.execution.failed", { error: { status: 503 } })
+  f.emit("session.execution.interrupted")
+  await setImmediate()
+  t.mock.timers.tick(30000)
+  await setImmediate()
+  assert.equal(f.notifications.at(-1).description, "Relay paused")
+  assert.equal(f.notifications.length, 3)
+})
+
 test("reload in a worktree keeps the step chain, expires review and drains a concurrent finish", async t => {
   const f = await fixture(t)
   const first = await f.load(f.target)
@@ -244,7 +383,7 @@ test("reload in a worktree keeps the step chain, expires review and drains a con
   await first.dispose()
   assert.equal(f.storage.size, 1)
   const next = await f.load(f.target)
-  assert.equal(f.storage.size, 0)
+  assert.equal(f.storage.size, 1)
   assert.equal(f.created.length, 1)
   assert.equal(f.notifications.length, 2)
   assert.ok(f.notifications[1].text.includes(tip))
@@ -259,6 +398,7 @@ test("reload in a worktree keeps the step chain, expires review and drains a con
   const finish = next.git("finish", { message: "All", localOnly: true })
   await next.dispose()
   assert.match((await finish).content, /Keep this commit local/)
+  assert.equal(f.storage.size, 0)
   assert.deepEqual(f.info.model, f.model)
   assert.equal(git("rev-parse", "HEAD^"), base)
   assert.equal(git("diff", tip, "HEAD"), "")
@@ -279,7 +419,7 @@ test("reload waits for the writer and retains pending ownership, repair limits a
   const unloading = f.source.dispose()
   assert.deepEqual(await waiting.promise, { sessionID: "relay-worker-S1" })
   assert.deepEqual(f.interrupts, [{ sessionID: "relay-worker-S1", resume: false }])
-  assert.equal(f.storage.size, 0)
+  assert.equal(f.storage.size, 1)
   writeFileSync(join(f.directory, "output"), "partial")
   done.resolve()
   await unloading
@@ -288,9 +428,9 @@ test("reload waits for the writer and retains pending ownership, repair limits a
   assert.match((await next.git("start")).content, /Existing edits: \["personal"\]/)
   await assert.rejects(next.child("relay-worker", "S2", "personal"), /Existing user/)
   await assert.rejects(next.child("relay-worker", "S2", "output"), /Concurrent write/)
-  await assert.rejects(next.child("relay-fixer", "S1", "output"), /Repair limit/)
   await next.git("review", { files: ["output"] })
-  await next.git("stop", { reason: "Repair limit reached for S1" })
+  await assert.rejects(next.child("relay-fixer", "S1", "output"), /Repair limit/)
+  assert.match(f.notifications.at(-1).text, /Repair limit/)
   await next.dispose()
   const last = await f.load(f.directory)
   await assert.rejects(last.git("start"), /No approved/)
@@ -323,7 +463,7 @@ test("reload expires an unclaimed handoff and restores Build without reawakening
   await f.source.dispose()
   t.mock.timers.tick(30_001)
   await setImmediate()
-  assert.equal(f.storage.size, 0)
+  assert.equal(f.storage.size, 1)
   assert.deepEqual(f.info.model, f.model)
   assert.equal(f.notifications.at(-1).resume, false)
   const next = await f.load(f.directory)
@@ -339,7 +479,7 @@ test("reload stops when a writer is idle with an outstanding shell", async t => 
   const sessionID = "relay-worker-S1"
   await f.source.hooks["experimental.idle"]({ sessionID, background: [{ kind: "shell", sessionID }] })
   await f.source.dispose()
-  assert.equal(f.storage.size, 0)
+  assert.equal(f.storage.size, 1)
   assert.match(f.notifications.at(-1).text, /background work/)
   const next = await f.load(f.directory)
   await assert.rejects(next.git("start"), /No approved/)
@@ -371,7 +511,7 @@ for (const change of ["external commit", "branch", "assigned file", "unassigned 
     assert.deepEqual((await next.context()).tools, {})
     assert.equal(git("rev-parse", "HEAD"), head)
     assert.equal(git("status", "--porcelain"), status)
-    assert.equal(f.storage.size, 0)
+    assert.equal(f.storage.size, 1)
   })
 }
 
@@ -400,23 +540,23 @@ test("move once, await target readiness, use only its checkout and restore the m
   assert.equal(f.git("-C", f.target, "branch", "--show-current"), branch)
   assert.equal(f.git("-C", f.directory, "branch", "--show-current"), "main")
   assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? dirty")
-  assert.ok((await target.git("stop", { reason: "Missing prerequisite" })).content.includes(f.target))
+  await target.pause("Missing prerequisite")
+  assert.ok(f.notifications.at(-1).text.includes(f.target))
   assert.deepEqual(f.info.model, f.model)
   assert.throws(() => target.before("question"), /stopped/)
 })
 
-test("stop requires a blocker and reports it with the existing checkout", async t => {
+test("Build cannot stop an RFC; a blocker pauses it and preserves edits", async t => {
   const f = await fixture(t)
   await f.approve("## Plan\nCorrect chat")
   await f.notified
   await f.source.git("start")
-  for (const reason of [undefined, " \n ", 42]) {
-    await assert.rejects(f.source.git("stop", { reason }), /reason/)
-  }
+  await assert.rejects(f.source.git("stop", { reason: "done" }), /Unknown Relay action/)
   await f.source.child("relay-worker", "S1", "output")
   writeFileSync(join(f.directory, "output"), "partial")
   const reason = "S1 needs a schema change outside the approved scope"
-  const { content } = await f.source.git("stop", { reason })
+  await f.source.pause(reason)
+  const { text: content } = f.notifications.at(-1)
   assert.ok(content.includes(reason))
   assert.ok(content.includes(f.directory))
   assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? output")
@@ -429,7 +569,7 @@ test("stop preserves a manual variant change on the same orchestrator model", as
   await f.notified
   const selected = { providerID: "test", id: "custom", variant: "medium" }
   f.info.model = selected
-  await f.source.git("stop", { reason: "User cancelled" })
+  await f.source.control("cancel", "cancel")
   assert.deepEqual(f.info.model, selected)
 })
 
@@ -462,7 +602,7 @@ test("an in-place free-text approval keeps the old workflow but stop blocks ever
   await f.approve("## Plan\nFix chat", "Yes, proceed")
   assert.equal((await f.notified).path, f.directory)
   assert.deepEqual(f.created, [])
-  await f.source.git("stop", { reason: "User cancelled" })
+  await f.source.control("cancel", "cancel")
   f.emit("session.execution.succeeded")
   f.emit("session.agent.selected", { agent: "build" })
   await setImmediate()
@@ -477,7 +617,7 @@ test("an in-place free-text approval keeps the old workflow but stop blocks ever
   f.messages.push({ type: "user", id: "next" })
   assert.deepEqual((await f.source.context()).tools, { question: {}, subagent: {} })
   f.source.before("subagent", { agent: "general" })
-  assert.equal(f.notifications.length, 1)
+  assert.equal(f.notifications.at(-1).description, "RFC cancelled")
 })
 
 for (const timing of ["during Build", "while reporting stop"]) {
@@ -488,7 +628,7 @@ for (const timing of ["during Build", "while reporting stop"]) {
     assert.equal((await f.notified).resume, true)
     await target.context()
     if (timing === "while reporting stop") {
-      assert.ok((await target.git("stop", { reason: "User cancelled" })).content.includes(f.target))
+      await target.pause()
       assert.deepEqual((await target.context()).tools, {})
     }
     assert.deepEqual(f.interrupts, [])
@@ -500,7 +640,7 @@ for (const timing of ["during Build", "while reporting stop"]) {
     if (timing === "during Build") {
       assert.equal(f.notifications.length, 2)
       assert.equal(f.notifications[1].resume, false)
-      assert.equal(f.notifications[1].text, `RFC interrupted: session.moved\nWorktree: ${f.target}`)
+      assert.ok(f.notifications[1].text.startsWith(`RFC interrupted: session.moved\nWorktree: ${f.target}`))
     }
   })
 }
@@ -516,7 +656,7 @@ for (const [before, after] of [[1, 0], [2, 0], [0, 2], [1, 1]]) {
     assert.ok((await f.source.context()).tools.relay_git)
     for (let i = 0; i < before; i++) await prompt(`queued-${i}`)
     if (before > 1) assert.ok((await f.source.context()).tools.relay_git)
-    await f.source.git("stop", { reason: "User cancelled" })
+    await f.source.pause()
     for (let i = before; i < before + after; i++) await prompt(`queued-${i}`)
     f.messages.push({ type: "synthetic", id: "notice", text: "Ordinary Build" })
     assert.deepEqual((await f.source.context()).tools, {})
@@ -636,10 +776,10 @@ for (const event of ["session.execution.interrupted", "session.moved"]) {
       started.resolve()
       return pending.promise
     }
-    await f.approve("## Plan\nFix chat")
-    assert.equal((await f.notified).resume, true)
     await f.approve(plan, "Implement", creating)
     await started.promise
+    await f.approve("## Plan\nFix chat")
+    assert.equal((await f.notified).resume, true)
     try {
       f.emit(event, { sessionID: creating, projectID: f.projectID, location: { directory: f.target } })
       f.emit("session.execution.interrupted")

@@ -74,14 +74,21 @@ export function reserve(run, input, config) {
       assigned.set(key, file)
     }
     const fixes = run.attempts.get(step)
-    if (fixes !== undefined || input.agent === "relay-fixer") {
-      if ((fixes ?? 0) >= config.maxFixRounds) throw new Error(`Repair limit reached for ${step}. Stop and report why.`)
+    const failed = run.failures?.[step]
+    if (failed?.agent === input.agent && failed.files.length === files.size &&
+        failed.files.every(file => files.has(file))) {
+      // An interrupted assignment hasn't completed a repair round.
+      delete run.failures[step]
+    } else if (fixes !== undefined || input.agent === "relay-fixer") {
+      if ((fixes ?? 0) >= config.maxFixRounds) {
+        throw Object.assign(new Error(`Repair limit reached for ${step}. Inspect the remaining issues.`), { code: "REPAIR_LIMIT" })
+      }
       run.attempts.set(step, (fixes ?? 0) + 1)
     } else run.attempts.set(step, 0)
     for (const file of files) run.owners.set(file, step)
     run.review = undefined
   }
-  const job = { step, files, review: reviewer ? run.review : undefined }
+  const job = { step, agent: input.agent, files, review: reviewer ? run.review : undefined }
   run.active.add(job)
   return job
 }

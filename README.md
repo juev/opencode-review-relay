@@ -58,8 +58,8 @@ Ordinary Plan and Build conversations do not start Relay.
 The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
 planning skill. You approve the whole visible document once. Build can run
 steps sequentially if it discovers a conflict. If the work needs a different
-design or broader scope, Build stops and explains why. When Build calls
-`stop`, Relay shows the reason and the checkout path. Edits stay in place.
+design or broader scope, Build explains the blocker and asks you to pause.
+Edits stay in place.
 
 Each reviewer gets the complete patch before its tool history. This lets a
 provider reuse the patch across requests in that review when prompt caching
@@ -98,6 +98,27 @@ automatic rollback.
 On failure, inspect `git status`, `git diff` and `git log`. Earlier step
 commits and unfinished edits stay in place.
 
+## Pause, resume or cancel
+
+Press Esc in the parent session to pause an approved Build. In the execution
+checkout, use these commands from the original session or a new parent session:
+
+| Command | Result |
+| --- | --- |
+| `/rfc status` | Show the checkout, recorded steps, pending files and repair counts. |
+| `/rfc resume` | Confirm continuation of the saved plan in this session. |
+| `/rfc cancel` | Confirm permanent cancellation. Keep all commits, edits and the worktree. |
+
+Starting another `/rfc` in the same checkout offers to resume or cancel the
+previous run. Relay saves the original request, approved plan and progress in
+OpenCode plugin storage until `finish` or confirmed cancellation. Neither
+leaves a history entry in plugin storage. After a server restart, use
+`/rfc resume`. A saved plan alone cannot start execution.
+
+If Build returns early or fails, Relay retries up to three times without
+progress, after 1, 2 and 4 seconds. It pauses when retries or repair rounds
+run out. Resuming does not reset repair counts.
+
 ## Updating Relay during an RFC
 
 If OpenCode reloads Relay during an approved Build, the same session can
@@ -105,11 +126,11 @@ continue without another approval. Relay checks the checkout and keeps the
 step commits. Build inspects unfinished work, repeats the relevant checks
 and requests a fresh review before committing or squashing.
 
-Both plugin versions must support recovery. **Finish runs started on 0.12.0
-or earlier before upgrading.** Recovery requires the same OpenCode server
-process and a replacement plugin within 30 seconds. It does not cover Plan,
-worktree creation or a server restart. If Relay cannot verify the session or
-isolate the changes, it stops and leaves the work in place.
+Finish runs started before 0.15.0 before upgrading. Automatic reload needs
+the same server process and a replacement plugin within 30 seconds. After
+that, use `/rfc resume`. Recovery starts in Build, after any worktree move.
+If Git history or pending files changed unexpectedly, inspect the checkout
+before retrying. Relay does not roll back your edits.
 
 ## Upgrading from 0.9.x
 
@@ -117,7 +138,7 @@ isolate the changes, it stops and leaves the work in place.
   `/relay` panel and Alt+R binding are gone. Workers share one checkout.
 - Successful runs now create a commit. Previously Relay staged the result.
 - `maxParallel` defaults to 2 (1–4). `maxFixRounds` defaults to 5 (0–10)
-  per step and separately for integration. Set it to 0 to stop at the first
+  per step and separately for integration. Set it to 0 to pause at the first
   required repair.
 - Remove `checks`, `prepare`, `generate`, `stepChecks`, `checkLog`, `approval`,
   `maxSteps`, `sessionTimeoutMs`, `keepSessions` and `maxDiffBytes`. Relay
