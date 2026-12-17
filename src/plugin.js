@@ -105,7 +105,9 @@ export const definition = {
       if (run.previousModel) {
         await run.modelChange?.catch(() => {})
         const info = await ctx.session.get({ sessionID: run.sessionID })
-        if (info.model?.id === config.orchestrator.id && info.model.providerID === config.orchestrator.providerID) {
+        const selected = config.orchestrator
+        if (info.model?.id === selected.id && info.model.providerID === selected.providerID &&
+            info.model.variant === selected.variant) {
           await ctx.session.switchModel({ sessionID: run.sessionID, model: run.previousModel })
         }
       }

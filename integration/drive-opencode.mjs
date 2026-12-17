@@ -36,7 +36,10 @@ const skills = (await client.skill.list({ location }, call)).data
 for (const id of ["relay-grill-me", "relay-code-review", "relay-orchestrator"]) {
   assert(skills.some(s => s.id === id), id)
 }
-const create = async agent => (await session.create({ location, agent, title: "Test RFC" }, call)).id
+const original = { providerID: "planning", id: "plan-test", variant: "low" }
+const create = async agent => (await session.create({
+  location, agent, title: "Test RFC", model: mode === "local-only" ? original : undefined,
+}, call)).id
 const wait = sessionID => client.experimental.session.wait({ sessionID }, call)
 const agent = async sessionID => (await session.get({ sessionID }, call)).agent
 function worktrees() {
@@ -98,6 +101,7 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     ])
     for (const child of children) assert.equal(child.location.directory, result.location.directory)
     if (mode !== "default") assert.equal(result.model?.id, "plan-test")
+    if (mode === "local-only") assert.deepEqual(result.model, original)
     await session.prompt({ sessionID, text: "Ordinary Build" }, call)
     await wait(sessionID)
   } catch (error) {

@@ -17,8 +17,20 @@ commit. Add the package to `~/.config/opencode/opencode.jsonc` or the project's
 }
 ```
 
-The package includes the planning, orchestration and review skills. To choose
-different models for the roles, see [the configuration example](opencode.jsonc.example).
+The package includes the planning, orchestration and review skills. To use
+Terra at high effort for orchestration, set `roles` in the plugin's `options`:
+
+```json
+{
+  "roles": {
+    "orchestrator": { "provider": "openai", "model": "gpt-6.1-terra", "variant": "high" }
+  }
+}
+```
+
+Each role accepts an optional `variant` supported by its model. Keep the
+variant separate from the model ID. Omit `orchestrator` to use Build's
+model. See the [complete configuration example](opencode.jsonc.example).
 
 ## Run an RFC
 

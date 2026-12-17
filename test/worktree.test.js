@@ -153,7 +153,7 @@ async function fixture(t, options = {}) {
     const instance = {}
     const dispose = await definition.setup({
       location: { directory: path, project: { id: projectID } },
-      options: { roles: { orchestrator: { provider: "test", model: "custom" } } },
+      options: { roles: { orchestrator: { provider: "test", model: "custom", variant: "high" } } },
       command: { transform }, skill: { transform: noop }, agent: { transform: noop },
       session: { ...session, hook, async synthetic(input) {
         notifications.push({ ...input, path })
@@ -220,7 +220,7 @@ test("move once, await target readiness, use only its checkout and restore the m
   await setImmediate()
   assert.equal(f.notifications.length, 1)
   assert.deepEqual(f.interrupts, [])
-  assert.equal(f.info.model.id, "custom")
+  assert.deepEqual(f.info.model, { providerID: "test", id: "custom", variant: "high" })
   await assert.rejects(f.source.git("start"), /No approved/)
   assert.equal((await target.git("start")).content, `Root: ${f.target}\nExisting edits: []`)
   assert.equal(f.git("-C", f.target, "branch", "--show-current"), branch)
@@ -229,6 +229,16 @@ test("move once, await target readiness, use only its checkout and restore the m
   assert.ok((await target.git("stop")).content.includes(f.target))
   assert.deepEqual(f.info.model, f.model)
   assert.throws(() => target.before("question"), /stopped/)
+})
+
+test("stop preserves a manual variant change on the same orchestrator model", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nCorrect chat")
+  await f.notified
+  const selected = { providerID: "test", id: "custom", variant: "medium" }
+  f.info.model = selected
+  await f.source.git("stop")
+  assert.deepEqual(f.info.model, selected)
 })
 
 test("the approved Markdown code spans select literal Git refs including paired underscores", async t => {

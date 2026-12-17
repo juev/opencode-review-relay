@@ -43,7 +43,10 @@ def fixture(path, httpd, roles, plugin=None):
     conf = {'model':next(iter(roles)), 'providers':{}}
     for ref in roles:
         provider, model = ref.split('/',1)
-        conf['providers'].setdefault(provider, {'package':'@opencode/ai/providers/openai-compatible', 'settings':{'baseURL':f'http://127.0.0.1:{httpd.server_port}/v1/{provider}','apiKey':'fixture-key'},'models':{}})['models'][model] = {'capabilities':{'toolCall':True}}
+        conf['providers'].setdefault(provider, {'package':'@opencode/ai/providers/openai-compatible', 'settings':{'baseURL':f'http://127.0.0.1:{httpd.server_port}/v1/{provider}','apiKey':'fixture-key'},'models':{}})['models'][model] = {
+            'capabilities': {'toolCall': True},
+            'variants': [{'id': v, 'settings': {'reasoningEffort': v}} for v in ('low', 'medium', 'high')],
+        }
     if plugin: conf['plugins'] = [plugin]
     (root/'opencode.json').write_text(json.dumps(conf))
     (root/'fixture.txt').write_text('original\n')

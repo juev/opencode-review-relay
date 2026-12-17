@@ -1,11 +1,14 @@
 function model(role, value) {
   if (value === undefined) return
-  for (const key of ["provider", "model", ...(value?.agent === undefined ? [] : ["agent"])]) {
+  for (const key of ["provider", "model", "agent", "variant"]) {
+    if ((key === "agent" || key === "variant") && value?.[key] === undefined) continue
     if (typeof value?.[key] !== "string" || !value[key].trim()) {
       throw new TypeError(`roles.${role}.${key} must be a non-empty string`)
     }
   }
-  return { providerID: value.provider.trim(), id: value.model.trim() }
+  const ref = { providerID: value.provider.trim(), id: value.model.trim() }
+  if (value.variant !== undefined) ref.variant = value.variant.trim()
+  return ref
 }
 
 export function parseConfig(options = {}) {

@@ -10,6 +10,10 @@ ROOT = probe['ROOT']
 MODELS = ['planning/plan-test', 'building/worker-test', 'fixing/fix-test', 'reviewing/review-test', 'routing/orchestrator-test']
 roles = {name: dict(zip(('provider', 'model'), value.split('/')))
          for name, value in zip(['worker', 'fixer', 'reviewer', 'orchestrator'], MODELS[1:])}
+roles['orchestrator']['variant'] = 'high'
+roles['worker']['variant'] = 'medium'
+roles['fixer']['variant'] = 'low'
+roles['reviewer']['variant'] = 'high'
 plugin = {'package': os.getenv('RELAY_PACKAGE', str(ROOT.parent)), 'options': {'roles': roles}}
 BRANCH = 'macos/chat-corrections'
 
@@ -89,6 +93,9 @@ def respond(req):
     n = len(replies)
     if not tools and not replies:
         return "Title"
+    if model != 'plan-test':
+        expected = next(role['variant'] for role in roles.values() if role['model'] == model)
+        assert req.get('reasoning_effort') == expected, (model, req.get('reasoning_effort'), expected)
     if 'Ordinary Build' in str(req['messages'][-1]) or 'Ordinary planning' in history:
         assert 'You are the orchestrator.' not in system and 'relay_git' not in tools
         assert 'Stay in Plan. Read' not in system and model == 'plan-test'

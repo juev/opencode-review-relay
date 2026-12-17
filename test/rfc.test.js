@@ -109,3 +109,18 @@ test("legacy checks never execute; roles can inherit models or override them", (
   assert.throws(() => parseConfig({ maxFixRounds: -1 }), /maxFixRounds/)
   assert.throws(() => parseConfig({ roles: { reviewer: { model: "x" } } }), /provider/)
 })
+
+test("role variants are optional, provider-defined and inherited by an omitted fixer", () => {
+  const model = { provider: "test", model: "one" }
+  const config = parseConfig({ roles: {
+    orchestrator: { ...model, variant: " high " },
+    worker: { ...model, variant: "custom-effort" },
+    reviewer: model,
+  } })
+  assert.deepEqual(config.orchestrator, { providerID: "test", id: "one", variant: "high" })
+  assert.deepEqual(config.profiles.fixer.model, { providerID: "test", id: "one", variant: "custom-effort" })
+  assert.deepEqual(config.profiles.reviewer.model, { providerID: "test", id: "one" })
+  for (const variant of ["", "  ", null, 1, false]) {
+    assert.throws(() => parseConfig({ roles: { worker: { ...model, variant } } }), /roles\.worker\.variant/)
+  }
+})

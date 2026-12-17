@@ -81,8 +81,15 @@ A step becomes ready once each prerequisite has passed checks and review and
 been committed. Build may serialize more work or adjust command syntax. If a
 missing requirement or stale path prevents safe execution, or a change to the
 design or scope is necessary, Build stops and explains the conflict.
-`roles.orchestrator` can override the model for the run. The plugin restores
-the previous model when it ends.
+`roles.orchestrator` can override the model for the run. When the run ends,
+Relay restores the previous model and variant if the session still uses the
+orchestrator's provider, model and variant. A manual change to any of these
+keeps the user's selection.
+
+Each role model specifies `provider` and `model`, with an optional `variant`
+such as `high`. Relay trims these nonempty strings and passes the variant ID
+to OpenCode. Supported variants depend on the provider and model. Omitting
+`variant` leaves the choice to OpenCode.
 
 Expand relevant decision, invariant and acceptance IDs into text for each
 child. Include applicable rules and prerequisite results. Workers need the
