@@ -44,9 +44,11 @@ or guarantee identical proposals on repeated runs.
 
 ## Checkout selection
 
-Plan checks project instructions and the current checkout. If the project
-requires a new worktree, the first nonblank line of the proposal must have
-this form, followed by a blank line before the rest of the proposal:
+Plan checks the current checkout, project instructions and the user's latest
+decision. A user request for a new branch or worktree has the same effect as
+a project requirement for one. Before each approval, Plan checks that the
+first nonblank line names the agreed branch and base in this form, followed
+by a blank line:
 
 ```text
 Relay worktree: `macos/chat-corrections` from `origin/main`

@@ -65,11 +65,12 @@ Each reviewer gets the complete patch before its tool history. This lets a
 provider reuse the patch across requests in that review when prompt caching
 is available.
 
-## Projects that require a worktree
+## Working in a new branch
 
-If the current checkout already meets the project rules, Relay stays there.
-If the project requires a new worktree, Plan starts the proposal with the
-new branch and its starting ref, for example:
+You can plan on `master` and ask for a new branch or worktree during the
+interview. Plan also uses a new worktree when the project requires one.
+In either case, Plan starts the proposal with the new branch and its
+starting ref, for example:
 
 ```text
 Relay worktree: `macos/chat-corrections` from `origin/main`

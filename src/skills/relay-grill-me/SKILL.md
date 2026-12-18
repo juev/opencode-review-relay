@@ -9,9 +9,12 @@ that change behavior, scope, cost or compatibility. Recommend an option and
 explain its main trade-off. Keep decisions in the conversation. Skip the
 interview when there are no open decisions.
 
-Check the project's checkout rules and the current branch before proposing
-work. Stay in place if this checkout is suitable. Only if the project requires
-a new worktree, start the proposal with a line like this and a blank line:
+Check the current branch, project rules and the user's latest checkout
+decision, including interview answers. If the user requests a new branch
+or worktree, or the project requires one, plan a new worktree even when
+the current checkout is clean. Otherwise stay in place. Resolve conflicting
+instructions before approval. For a new worktree, start the proposal with
+this line followed by a blank line:
 
 Relay worktree: `macos/chat-corrections` from `origin/main`
 
@@ -88,9 +91,12 @@ each step. Do not wrap the proposal in a code fence, write a file or emit JSON.
 <project rules and user limits, including local-only requests>
 ```
 
-Before asking for approval, check the whole proposal silently. Fix missing
-sections, duplicate IDs and gaps in each sequence (D, I, AC, S). Separate
-multiple IDs with commas. Resolve each reference; dependencies
+Before asking for approval, check the whole proposal silently. Compare the
+first nonblank line with the agreed checkout. For a new worktree, verify the
+exact branch and base in the header. A step, prose or the approval question
+cannot substitute for it. For work in place, remove any stale header.
+Fix missing sections, duplicate IDs and gaps in each sequence (D, I, AC, S).
+Separate multiple IDs with commas. Resolve each reference; dependencies
 must point to earlier steps. Check paths against the checkout, distinguish new
 files from existing ones, and account for every conflicting write. Each step
 needs a write scope and a check. Cover every AC in a step or integration check.

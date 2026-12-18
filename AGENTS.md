@@ -20,8 +20,9 @@ need no local skill installation.
   Plan defines the steps, dependencies, write scopes and checks. Validate
   references, conflicting writes and acceptance coverage before approval.
   Do not generate a hidden JSON plan.
-  Check whether the project requires a new worktree. If so, put the new
-  branch and base in the visible header defined in the workflow specification.
+  If the user requests a new branch or worktree, or the project requires one,
+  verify the visible worktree header against the agreed branch and base before
+  each approval. Omit the header for work in place.
 - Ask for approval once, using OpenCode's `question` tool. Offer to implement,
   continue the discussion, or cancel. Accept an explicit free-text approval
   of the final plan. An interview answer, a request for changes, or a manual
