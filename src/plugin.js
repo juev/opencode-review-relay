@@ -78,7 +78,7 @@ const callKey = event => JSON.stringify([event.sessionID, event.messageID, event
 
 function newRun(sessionID) {
   const controller = new AbortController()
-  return { sessionID, controller, signal: controller.signal, phase: "starting", failures: {}, epoch: Symbol(),
+  return { sessionID, controller, signal: controller.signal, phase: "starting", failures: {},
     prompts: new Set(), active: new Set(), attempts: new Map(), owners: new Map() }
 }
 
@@ -95,7 +95,6 @@ export const definition = {
     const here = destination(ctx.location.project.id, directory)
     const location = JSON.stringify([here, ctx.location.workspaceID])
     let unloading = false
-    const forms = new Map()
 
     async function close(run, reason) {
       if (sessions.get(run.sessionID) !== run) return
@@ -169,67 +168,58 @@ export const definition = {
     async function command(input) {
       const { sessionID, prompt } = input
       const action = prompt.text?.trim()
-      const slot = checkoutSlot(ctx)
-      const text = await ctx.storage.get(slot.key)
-      const control = ["resume", "status", "cancel"].includes(action)
-      if (!text && !control) return start(input)
-      const info = await ctx.session.get({ sessionID })
-      if (info.parentID || unloading) throw new Error("Use an RFC command in a parent session")
-      let state
-      if (text) {
-        try { state = decode(text, slot.root) } catch {
-          if (action !== "cancel") throw new Error("Unreadable Relay checkpoint. Inspect the checkout before /rfc cancel.")
-        }
+      const report = text => ctx.session.synthetic({ sessionID, resume: false, description: `Relay RFC · ${text}`, text })
+      try {
+        await executeCommand(input, action, report)
+      } catch (error) {
+        await report(error.message)
       }
-      const owner = activeRoots.get(slot.root)
-      const options = []
-      if (text && action !== "status") {
-        if (state && !owner && action !== "cancel") options.push(["resume", "Resume"])
-        if (action !== "resume") options.push(["cancel", control ? "Cancel RFC" : "Cancel RFC and start a new one"])
-      }
-      options.push(["back", action === "status" || !state ? "Close" : "Back"])
-      const description = state ? [
-        `${owner ? "Running" : "Paused"}: ${state.reason ?? state.request ?? state.plan.slice(0, 100)}`,
-        slot.root, state.git?.ref, `Recorded: ${state.git?.commits.map(c => c.step).join(", ") || "none"}`,
-        `Pending: ${state.owners.map(([path]) => path).join(", ") || "none"}`,
-        `Repairs: ${JSON.stringify(state.attempts)}`,
-        "Cancellation preserves commits and edits but permanently removes resume information.",
-      ].filter(Boolean).join("\n") : text
-        ? `Delete the unreadable Relay checkpoint for ${slot.root}? Git and edits will be preserved.`
-        : "No unfinished RFC in this checkout."
-      const form = await ctx.session.form.create({ sessionID, title: "Relay RFC", fields: [{
-        key: "action", type: "string", required: true, custom: false, title: "Relay RFC", description,
-        options: options.map(([value, label]) => ({ value, label })),
-      }] })
-      if (options.length > 1) forms.set(form.id, {
-        input, slot, hash: digest(text), epoch: owner?.epoch, id: state?.id, options, restart: !control,
-      })
     }
 
-    async function answerForm({ input, slot, hash, epoch, id, options, restart }, action) {
+    async function executeCommand(input, action, report) {
       const { sessionID } = input
-      if (!options.some(([value]) => value === action) || action === "back" || unloading) return
+      const slot = checkoutSlot(ctx)
+      const owner = activeRoots.get(slot.root)
+      const text = await ctx.storage.get(slot.key)
+      const control = ["resume", "status", "cancel"].includes(action)
+      if (!text && !control && !owner) return start(input)
       const info = await ctx.session.get({ sessionID })
       if (info.parentID || info.revert || destination(info.projectID, info.location.directory) !== here) {
-        throw new Error("The session changed during confirmation")
+        throw new Error("Use an RFC command in a parent session in the execution checkout.")
       }
-      const owner = activeRoots.get(slot.root)
-      if (owner?.epoch !== epoch || unloading || (owner && owner.id !== id)) throw new Error("RFC changed. Check /rfc status.")
+      if (owner !== activeRoots.get(slot.root) || unloading) throw new Error("RFC changed. Check /rfc status.")
+      if (!text) return report(owner ? "Relay is transferring. Retry /rfc status." : "No unfinished RFC in this checkout.")
+      let state
+      try { state = decode(text, slot.root) } catch {
+        if (action !== "cancel" || owner) throw new Error("Unreadable Relay checkpoint. Inspect the checkout before /rfc cancel.")
+      }
+      if (action === "status" || !control) {
+        return report([
+          `${owner ? "Running" : "Paused"}: ${state.reason ?? state.request ?? state.plan.slice(0, 100)}`,
+          slot.root, state.git?.ref, `Recorded: ${state.git?.commits.map(c => c.step).join(", ") || "none"}`,
+          `Pending: ${state.owners.map(([path]) => path).join(", ") || "none"}`,
+          `Repairs: ${JSON.stringify(state.attempts)}`,
+          !control && !owner && "Use /rfc resume to continue the existing RFC.",
+          !control && "To start over, run /rfc cancel and repeat your new request.",
+        ].filter(Boolean).join("\n"))
+      }
+      const hash = digest(text)
       if (action === "cancel") {
         if (owner) {
+          if (owner.id !== state.id) throw new Error("RFC changed. Check /rfc status.")
           if (!owner.cancel) throw new Error("Relay is transferring. Retry cancellation.")
           await owner.cancel()
         } else {
           const release = lockCheckout(slot.root)
           try {
             const current = await ctx.storage.get(slot.key)
-            if (!current || digest(current) !== hash || unloading) throw new Error("RFC changed during confirmation")
+            if (!current || digest(current) !== hash || unloading) throw new Error("RFC changed. Check /rfc status.")
             await ctx.storage.remove(slot.key)
           } finally { release() }
         }
-        if (restart) return start(input)
-        return ctx.session.synthetic({ sessionID, resume: false, description: "RFC cancelled", text: "RFC cancelled. Edits and commits preserved." })
+        return report("RFC cancelled. Edits and commits preserved.")
       }
+      if (owner) return report("An RFC is already running in this checkout. Check /rfc status.")
       if (busy(info) || sessions.has(sessionID) || moves.has(sessionID)) throw new Error("Resume in an idle parent session")
       const run = newRun(sessionID)
       run.phase = "switching"
@@ -834,19 +824,11 @@ At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFix
 
     const events = ctx.event.subscribe({ signal: abort.signal, types: [
       "session.agent.selected", "session.execution.succeeded", "session.execution.failed",
-      "session.execution.interrupted", "session.deleted", "session.moved", "form.replied", "form.cancelled",
+      "session.execution.interrupted", "session.deleted", "session.moved",
     ] })
     async function observe() {
       for await (const { type, data } of events) {
         const { sessionID } = data
-        if (type.startsWith("form.")) {
-          const form = forms.get(data.id)
-          if (!form || form.input.sessionID !== sessionID) continue
-          forms.delete(data.id)
-          if (type === "form.replied") track(answerForm(form, data.answer.action).catch(error =>
-            ctx.session.synthetic({ sessionID, resume: false, description: "Relay RFC", text: error.message })))
-          continue
-        }
         const move = moves.get(sessionID)
         const run = move?.run ?? sessions.get(sessionID)
         const stop = move?.fail ?? fail

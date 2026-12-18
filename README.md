@@ -119,12 +119,14 @@ checkout, use these commands from the original session or a new parent session:
 | Command | Result |
 | --- | --- |
 | `/rfc status` | Show the checkout, recorded steps, pending files and repair counts. |
-| `/rfc resume` | Confirm continuation of the saved plan in this session. |
-| `/rfc cancel` | Confirm permanent cancellation. Keep all commits, edits and the worktree. |
+| `/rfc resume` | Verify the checkout and continue the saved plan in this idle session. |
+| `/rfc cancel` | Stop the run and delete its checkpoint. Keep all commits, edits and the worktree. |
 
-Starting another `/rfc` in the same checkout offers to resume or cancel the
-previous run. Relay saves the original request, approved plan and progress in
-OpenCode plugin storage until `finish` or confirmed cancellation. Neither
+These commands take effect immediately. Relay shows status and errors in chat.
+If another `/rfc` finds a paused run, use `/rfc resume` to continue it or
+`/rfc cancel` and repeat the new request to start over.
+Relay saves the original request, approved plan and progress in
+OpenCode plugin storage until `finish` or `/rfc cancel`. Neither
 leaves a history entry in plugin storage. After a server restart, use
 `/rfc resume`. A saved plan alone cannot start execution.
 

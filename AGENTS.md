@@ -37,10 +37,11 @@ need no local skill installation.
 
 - Automatically resume an approved Build on plugin reload only through a
   live transfer in the same server process. After interruption or restart,
-  require explicit `/rfc resume` confirmation in the execution checkout.
+  require `/rfc resume` in the execution checkout. The command itself is
+  confirmation. Report status and command errors directly in chat.
   Verify the checkout and step history, preserve limits and repeat pending
   reviews. Never infer approval from Git, history or a checkpoint alone.
-  Delete the checkpoint after finish or confirmed `/rfc cancel`.
+  Delete the checkpoint after finish or explicit `/rfc cancel`.
 - `relay-orchestrator` checks the approved steps against the checkout, keeps
   their IDs and dependencies, and sends self-contained assignments to native
   OpenCode subagents. Pause if the design or scope must change. Use OpenCode's

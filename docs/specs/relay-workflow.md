@@ -87,14 +87,15 @@ process can reclaim the lock if the old PID no longer exists.
 Relay records assignments before dispatch, pending edits after writer tools,
 and Git progress before and after ref changes. The checkpoint includes the
 original request and approved proposal. A pause has no expiration. A successful
-`finish` or confirmed cancellation removes the record, including the plan.
+`finish` or `/rfc cancel` removes the record, including the plan.
 
 In the execution checkout, `/rfc status` shows the recorded and pending work.
-`/rfc resume` asks for confirmation in the same or a new idle parent session.
-The answer applies to that checkpoint only. A second owner cannot resume it.
-`/rfc cancel` asks before interrupting the run and removing the checkpoint.
-It preserves the worktree, edits and commits. A new task in an occupied checkout
-offers to resume, cancel and start over, or go back.
+`/rfc resume` authorizes continuation in the same or a new idle parent session.
+Relay verifies the checkpoint and rejects a second owner. `/rfc cancel`
+interrupts an active run and removes the checkpoint, preserving the worktree,
+edits and commits. These commands require no form reply. Relay shows status
+and errors in chat. A new task in an occupied checkout leaves the run intact
+and shows which commands can continue it or clear it before starting over.
 
 An interrupted parent pauses. An early return without background work or a
 transient provider failure schedules a continuation after 1, 2, then 4 seconds
@@ -117,7 +118,7 @@ and the worktree move still require the original instance. A server restart,
 an old transcript or a stored checkpoint alone cannot authorize execution.
 
 1. On unload, Relay blocks new dispatches and waits for any running
-   `relay_git` action. A completed `finish` or confirmed cancellation ends
+   `relay_git` action. A completed `finish` or explicit cancellation ends
    the run. Relay interrupts active children and waits for them to stop.
    An unconfirmed launch or outstanding background shell prevents recovery.
 2. Relay writes a checkpoint to OpenCode plugin storage. It includes the

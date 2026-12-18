@@ -97,7 +97,6 @@ async function fixture(t, options = {}) {
   const { info, messages } = state(sessionID)
   const notifications = []
   const storage = new Map()
-  const forms = []
   const interrupts = []
   const created = []
   const moved = Promise.withResolvers()
@@ -106,12 +105,8 @@ async function fixture(t, options = {}) {
     for (const instance of instances) instance.events?.enqueue({ type, data: { sessionID, ...data } })
   }
   const session = {
-    form: { async create(input) {
-      const form = { ...input, id: `form-${forms.length}` }
-      forms.push(form)
-      return form
-    } },
     async get({ sessionID }) {
+      await options.beforeGet?.(sessionID)
       if (options.getError) throw options.getError
       return state(sessionID).info
     },
@@ -192,15 +187,10 @@ async function fixture(t, options = {}) {
     const call = { agent: "build", sessionID, signal: new AbortController().signal }
     return {
       hooks, dispose: instance.dispose,
-      async control(text, action, id = sessionID) {
+      async control(text, id = sessionID) {
+        const before = notifications.length
         await hooks.rfc({ sessionID: id, prompt: { text } })
-        const form = forms.at(-1)
-        if (action) {
-          assert.ok(form.fields[0].options.some(o => o.value === action))
-          emit("form.replied", { sessionID: id, id: form.id, answer: { action } })
-          await setImmediate()
-        }
-        return form
+        return notifications.slice(before).find(item => item.sessionID === id)
       },
       async pause(question = "User decision required") {
         await hooks["execute.after"]({ ...call, tool: "question", input: { questions: [{ header: "RFC blocked", question }] } })
@@ -249,14 +239,14 @@ test("Build can fetch and select the agreed branch on resume before dispatch", a
   await f.notified
   await f.source.git("start")
   await f.source.pause()
-  await f.source.control("resume", "resume")
+  await f.source.control("resume")
   await f.source.git("start")
   await assert.rejects(f.source.git("fetch", { remote: "--all" }), /configured/)
   await f.source.git("fetch")
   await assert.rejects(f.source.git("branch", { branch: "-f" }), /literal/)
   await f.source.git("branch", { branch: "ticket", base: "origin/main" })
   await f.source.pause()
-  await f.source.control("resume", "resume")
+  await f.source.control("resume")
   await f.source.git("start")
   const state = JSON.parse((await f.source.git("status")).content)
   assert.equal(state.branch, "ticket")
@@ -315,7 +305,7 @@ test("parallel writers serialize scoped staging; fixer can unstage but cannot co
   await assert.rejects(f.source.git("commit", { message: "skip" }), /independent review/)
 })
 
-test("manual interruption preserves pending edits, requires confirmation and only one session can resume", async t => {
+test("direct commands preserve pending edits and only one session can resume", async t => {
   const f = await fixture(t)
   await f.approve("## Plan\nWrite output")
   await f.notified
@@ -327,54 +317,62 @@ test("manual interruption preserves pending edits, requires confirmation and onl
   await f.source.dispose()
   const next = await f.load(f.directory)
   const status = await next.control("status")
-  assert.match(status.fields[0].description, /Paused:.*interrupted/)
-  assert.match(status.fields[0].description, /Pending: output/)
-  await next.control("Fix something else", "back")
+  assert.equal(status.resume, false)
+  assert.match(status.text, /Paused:.*interrupted/)
+  assert.match(status.text, /Pending: output/)
+  const conflict = await next.control("Fix something else")
+  assert.equal(conflict.resume, false)
+  assert.match(conflict.text, /\/rfc resume.*\/rfc cancel/s)
   await assert.rejects(next.git("start"), /No approved/)
-  const a = await next.control("resume")
-  const b = await next.control("resume", undefined, "new")
-  for (const { id, sessionID } of [a, b]) f.emit("form.replied", { id, sessionID, answer: { action: "resume" } })
-  await setImmediate()
+  await Promise.all([next.control("resume"), next.control("resume", "new")])
   const resumed = f.notifications.filter(n => n.description === "Relay · Resume RFC")
   assert.equal(resumed.length, 1)
   assert.ok(resumed[0].text.includes("output"))
   await next.hooks.relay_git({ action: "start" }, { agent: "build", sessionID: resumed[0].sessionID, signal: new AbortController().signal })
-  await next.control("cancel", "back")
+  assert.match((await next.control("resume")).text, /already running/)
   assert.equal(f.storage.size, 1)
-  await next.control("cancel", "cancel")
+  assert.match((await next.control("cancel")).text, /RFC cancelled/)
   assert.equal(f.storage.size, 0)
-  assert.match((await next.control("resume")).fields[0].description, /No unfinished/)
+  assert.match((await next.control("resume")).text, /No unfinished/)
   assert.equal(f.git("-C", f.directory, "status", "--porcelain"), "?? output")
 })
 
-test("an old cancellation form cannot remove a new run or a different checkout owner's lock", async t => {
-  const f = await fixture(t)
+test("a delayed cancel command cannot remove a replacement run or its lock", async t => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const f = await fixture(t, { beforeGet(id) {
+    if (id === "slow") {
+      entered.resolve()
+      return release.promise
+    }
+  } })
   await f.approve("## Plan\nFirst")
   await f.notified
-  const stale = await f.source.control("cancel")
+  const stale = f.source.control("cancel", "slow")
+  await entered.promise
   assert.throws(() => lockCheckout(f.directory), /claim checkout/)
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   await f.approve("## Plan\nSecond", "Implement", "second")
   await setImmediate()
-  f.emit("form.replied", { id: stale.id, answer: { action: "cancel" } })
-  await setImmediate()
+  release.resolve()
+  assert.match((await stale).text, /RFC changed/)
   assert.equal(f.storage.size, 1)
   assert.ok([...f.storage.values()][0].includes("Second"))
   assert.throws(() => lockCheckout(f.directory), /claim checkout/)
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   assert.equal(f.storage.size, 0)
 })
 
-test("an unreadable checkpoint never executes and requires confirmed cancellation to clear", async t => {
+test("an unreadable checkpoint reports the error in chat and only cancel clears it", async t => {
   const f = await fixture(t)
   await f.approve("## Plan\nFirst")
   await f.notified
   await f.source.pause()
   f.storage.set([...f.storage.keys()][0], "{}")
-  await assert.rejects(f.source.control("resume"), /Unreadable/)
-  await f.source.control("cancel", "back")
+  assert.match((await f.source.control("resume")).text, /Unreadable/)
+  assert.match((await f.source.control("status")).text, /Unreadable/)
   assert.equal(f.storage.size, 1)
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   assert.equal(f.storage.size, 0)
   await assert.rejects(f.source.git("start"), /No approved/)
 })
@@ -387,7 +385,7 @@ test("a child admitted after cancellation is interrupted and cannot restore the 
   const event = { sessionID: f.sessionID, tool: "subagent", id: "launch", agent: "build",
     input: { agent: "relay-worker", description: "S1: write", prompt: "Write: output" } }
   await f.source.hooks["execute.before"](event)
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   await f.source.hooks["execute.after"]({ ...event, result: { output: { sessionID: "late" } } })
   assert.deepEqual(f.interrupts.at(-1), { sessionID: "late", resume: false })
   assert.equal(f.storage.size, 0)
@@ -409,7 +407,7 @@ test("a failed worker can retry without consuming repairs and a failed reviewer 
   await setImmediate()
   await assert.rejects(f.source.git("commit", { message: "S1" }), /independent review/)
   await f.source.child("relay-reviewer", "S1")
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
 })
 
 test("transient provider failures back off; a manual interrupt cancels a queued retry", async t => {
@@ -644,7 +642,7 @@ test("stop preserves a manual variant change on the same orchestrator model", as
   await f.notified
   const selected = { providerID: "test", id: "custom", variant: "medium" }
   f.info.model = selected
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   assert.deepEqual(f.info.model, selected)
 })
 
@@ -677,7 +675,7 @@ test("an in-place free-text approval keeps the old workflow but stop blocks ever
   await f.approve("## Plan\nFix chat", "Yes, proceed")
   assert.equal((await f.notified).path, f.directory)
   assert.deepEqual(f.created, [])
-  await f.source.control("cancel", "cancel")
+  await f.source.control("cancel")
   f.emit("session.execution.succeeded")
   f.emit("session.agent.selected", { agent: "build" })
   await setImmediate()
@@ -692,7 +690,7 @@ test("an in-place free-text approval keeps the old workflow but stop blocks ever
   f.messages.push({ type: "user", id: "next" })
   assert.deepEqual((await f.source.context()).tools, { question: {}, subagent: {} })
   f.source.before("subagent", { agent: "general" })
-  assert.equal(f.notifications.at(-1).description, "RFC cancelled")
+  assert.match(f.notifications.at(-1).description, /RFC cancelled\. Edits and commits preserved\./)
 })
 
 for (const timing of ["during Build", "while reporting stop"]) {

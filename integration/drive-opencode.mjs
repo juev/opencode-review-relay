@@ -51,27 +51,32 @@ async function assertInPlace(sessionID) {
   assert.equal((await session.get({ sessionID }, call)).location.directory, directory)
   assert.deepEqual(worktrees(), [directory])
 }
-async function control(sessionID, text, action, expected) {
+async function control(sessionID, text, expected) {
+  // Non-resuming notices stay in the TUI inbox until the next turn.
+  const inbox = () => session.inbox.list({ sessionID }, call)
+  const before = new Set((await inbox()).map(m => m.id))
   await session.command({ sessionID, name: "rfc", text }, call)
-  const form = await until(async () => (await session.form.list({ sessionID }, call))[0], text)
-  assert.match(form.fields[0].description, expected)
-  await session.form.reply({ sessionID, formID: form.id, answer: { action } }, call)
+  assert.deepEqual(await session.form.list({ sessionID }, call), [])
+  if (expected) await until(async () => (await inbox()).some(m =>
+    !before.has(m.id) && expected.test(m.payload.description ?? "")), text)
 }
 if (mode === "complete") {
   const id = await create("build")
-  await control(id, "resume", "resume", /Recorded: s1, s2/)
+  await control(id, "status", /Recorded: s1, s2/)
+  await control(id, "resume")
   await until(async () => JSON.stringify(await client.message.list({ sessionID: id }, call)).includes("RESUMED_AND_FINISHED"), "finish")
   await wait(id)
-  await control(id, "status", "back", /No unfinished/)
+  await control(id, "status", /No unfinished/)
   process.exit(0)
 }
 if (mode === "restart") {
   const id = await create("build")
-  await control(id, "resume", "resume", /Paused/)
+  await control(id, "status", /Paused/)
+  await control(id, "resume")
   await until(async () => JSON.stringify(await client.message.list({ sessionID: id }, call)).includes("RESUMED_IN_NEW_SESSION"), "resume")
   await wait(id)
-  await control(id, "cancel", "cancel", /Running/)
-  await control(id, "status", "back", /No unfinished/)
+  await control(id, "cancel", /RFC cancelled/)
+  await control(id, "status", /No unfinished/)
   process.exit(0)
 }
 const ordinary = await create("plan")
@@ -95,8 +100,8 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
         await until(() => existsSync(`${directory}/../busy-${phase}`), `interrupt ${phase}`, 25000)
         await session.interrupt({ sessionID, resume: false }, call)
         await wait(sessionID)
-        await control(sessionID, "status", "back", /Paused:.*interrupted/)
-        if (phase === 13) await control(sessionID, "resume", "resume", /Recorded: s1, s2/)
+        await control(sessionID, "status", /Paused:.*interrupted/)
+        if (phase === 13) await control(sessionID, "resume")
       }
       continue
     }
@@ -151,10 +156,10 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     if (mode !== "default") assert.equal(result.model?.id, "plan-test")
     if (mode === "local-only") assert.deepEqual(result.model, original)
     if (mode === "default") {
-      await control(sessionID, "status", "back", /Running/)
+      await control(sessionID, "status", /Running/)
       await until(async () => JSON.stringify(await messages()).split("RETRIED_BUILD").length >= 4, "retry limit")
       await wait(sessionID)
-      await control(sessionID, "status", "back", /Three automatic retries/)
+      await control(sessionID, "status", /Three automatic retries/)
     }
     await session.prompt({ sessionID, text: "Ordinary Build" }, call)
     await wait(sessionID)
