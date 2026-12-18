@@ -16,7 +16,9 @@ Relay sends the proposal to Build in the same session.
 
 ## Proposal layout
 
-Plan uses the [template in relay-grill-me](../../src/skills/relay-grill-me/SKILL.md).
+Plan reads enough code to define behavior, write scope, risks and acceptance
+criteria. Workers investigate implementation details. Plan uses the
+[template in relay-grill-me](../../src/skills/relay-grill-me/SKILL.md).
 The optional worktree header comes first. Keep English headings and labels
 in the order below and write the content in the user's language. Use `none`
 for empty fields. One step is enough for a small change.
@@ -139,8 +141,9 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    changing Git.
 5. Build continues from the first unfinished step. It checks partial work
    before assigning more changes. It repeats checks and review for pending
-   changes or integration. The old review cannot authorize `commit` or
-   `finish`. A completed step keeps its commit until the final squash.
+   changes or integration. Pre-reload verdicts and check results cannot
+   authorize `commit` or `finish`. A completed step keeps its commit until the
+   final squash.
 
 ## Orchestration
 
@@ -161,13 +164,29 @@ to OpenCode. Supported variants depend on the provider and model. Omitting
 `variant` leaves the choice to OpenCode.
 
 Expand relevant decision, invariant and acceptance IDs into text for each
-child. Include applicable rules and prerequisite results. Workers need the
-step's context, changes, edge cases and checks. Reviewers need the scope,
-expected behavior and relevant check results. Repeat the combined criteria
-for the final reviewer. After the Write lines, give writers the goal,
-constraints and checks. State each requirement once. Omit unrelated steps,
-transcripts and raw tool logs. Writers should read relevant ranges, reuse
-results for unchanged code and limit check output to failures and summaries.
+child. Include applicable project rules and prerequisite results. Workers need
+the step's context, changes, edge cases, checks and reporting needs. Reviewers
+need the scope, expected behavior and relevant check results. Repeat the
+combined criteria for the final reviewer. After the Write lines, give writers
+the goal, constraints and checks. State each requirement once. Omit unrelated
+steps, transcripts and raw tool logs. Workers study implementation details
+independently, read relevant ranges, run assigned checks, fix their own errors
+within scope and rerun affected checks. Reuse results only for unchanged code;
+limit check output to failures and summaries. Briefly report changed paths,
+commands with cwd and results, gaps, risks and blockers.
+
+Accept each step from its actual diff, worker report and criteria. The
+orchestrator reads the checkout diff with read-only Git commands, including
+untracked files; `relay_git review` prepares the patch for the reviewer rather
+than returning it as a tool result. Reuse passing local check results when
+they cover unchanged code and environment and project rules allow it. Repeat
+checks when the report is incomplete or contradicts the diff, inputs or
+environment changed, including concurrent sibling work, a material risk
+remains or project rules require it. Project and pre-commit checks remain
+mandatory before commit; integration checks run on the combined result and
+publication checks remain mandatory in delivery. After each fix, including
+the last allowed round, repeat affected checks and request a fresh review if
+they pass.
 
 Workers, fixers and reviewers are native subagents. A role can select a
 base profile with `roles.<role>.agent` to inherit its system prompt and
@@ -230,8 +249,9 @@ Reviewers have no access.
    The orchestrator sends all blockers and failed checks together to the
    fixer, preserving numbers, evidence, scenarios and expected outcomes.
    The fixer stays within the approved scope and checks each reported case
-   and a related case. The orchestrator checks the results against the list
-   before a fresh review. Approval does not replace project or acceptance checks.
+   and a related case. The orchestrator checks the results against the list,
+   reruns affected checks and requests a fresh review before commit or finish.
+   Approval does not replace project or acceptance checks.
 3. `commit` records the reviewed paths only. Relay checks for changes since
    review and preserves unrelated index entries. It serializes commits even
    when workers ran concurrently.
@@ -244,8 +264,9 @@ Reviewers have no access.
    successful `finish` returns the SHA and delivery instructions to ordinary
    Build. The orchestrator sets `localOnly: true` on `finish` for a local-only
    request. Build then reports the result without pushing or publishing.
-   Otherwise Build follows project rules and the user's instructions. RFC
-   approval alone does not authorize publication.
+   Otherwise Build follows project rules, including required publication
+   checks, and the user's instructions. RFC approval alone does not authorize
+   publication.
 For a blocker, Build asks a question with the header `RFC blocked`. Relay
 pauses after the question. Report the reason, checkout path, attempted
 repairs and remaining issues. Check the last allowed
@@ -253,7 +274,7 @@ fix and request fresh review if checks pass. The default budget allows five
 repairs per step and five for integration. Reusing an existing step ID for more
 work counts as a repair unless retrying a failed assignment.
 
-Relay never runs a configured list of shell checks. Build runs the approved
-checks and those required by the project, then evaluates results. The runtime
-verifies that a reviewer ran, not the meaning of its verdict. These are agent
-responsibilities, not independent guarantees of correctness.
+Relay never runs a configured list of shell checks. Build verifies or runs the
+approved checks and those required by the project, then evaluates results. The
+runtime verifies that a reviewer ran, not the meaning of its verdict. These are
+agent responsibilities, not independent guarantees of correctness.

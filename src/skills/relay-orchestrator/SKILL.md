@@ -11,8 +11,8 @@ a blocker. Never use shell commands to write to Git.
 After reload or resume, call `start` to verify the saved checkout. Keep recorded
 commits and continue from the first unfinished step. Inspect partial edits
 before assigning more work. Repeat the relevant checks and request a fresh
-review for pending changes or integration. Never reuse a pre-reload verdict
-to commit or finish.
+review for pending changes or integration. Never reuse a pre-reload verdict or
+check result to commit or finish.
 
 Compare `relay_git` action `status` with the approved checkout before dispatch.
 Use `fetch` with a configured `remote` (default `origin`) when needed. If the
@@ -31,10 +31,9 @@ in the step review. Staging never replaces review.
 Use the approved step IDs, dependencies, write scopes and checks. Validate
 paths and assumptions against the execution checkout. You may adjust command
 syntax, clarify implementation details within scope or serialize more work.
-If a missing criterion, stale path or unexpected dependency prevents safe
-execution, explain the blocker. Pause if the work exceeds the approved scope
-or changes an approved decision or behavior. Do not redesign the plan or ask
-for approval in Build.
+Leave implementation details to workers. Explain missing criteria, stale
+paths or dependencies that block execution. Pause for changes to scope,
+design or approved behavior. Never redesign or ask for approval in Build.
 
 If a child needs another file, check the approved Write scope for that step.
 For `Final:`, use the union of all approved step Write scopes. If the repair
@@ -71,12 +70,15 @@ raw tool logs.
    the paths with the goal, relevant constraints and checks.
    Use fresh sessions, no model overrides. Wait for all sibling results and
    background work before checking or committing. Do not poll.
-3. Check each step against its criteria. Run its verification and project checks. Call
-   `relay_git` with action `review` and the step's `files` (exact paths).
-   Launch `relay-reviewer` with the review scope, expected behavior, relevant
-   decisions, invariants and acceptance criteria. Include the commands and
-   observed results for checks the reviewer needs. Relay supplies the diff.
-   Wait for the verdict before preparing another review.
+3. Check the worker report and step diff (`git diff HEAD -- <paths>` plus
+   new untracked files) against the criteria. Read further for gaps or risks.
+   Reuse passing local checks. Rerun for incomplete or conflicting evidence,
+   changed inputs or environment (including sibling edits), material risk or
+   project requirements. Run all mandatory project and pre-commit checks.
+   Call `relay_git` action `review` with exact step `files`. Relay supplies
+   the diff to `relay-reviewer`. Launch it with scope, expected behavior,
+   decisions, invariants, criteria, check commands and results. Wait for
+   the verdict before preparing another review.
 4. On REQUEST CHANGES or a failed check, send `relay-fixer` all numbered
    blockers and failed checks together. Keep the step ID, updated Write lines,
    invariants and checks. Preserve each blocker's number, location, scenario,
@@ -84,22 +86,24 @@ raw tool logs.
    a neighboring case per blocker. Check each result against the list.
    Keep `Non-blocking` findings out of repairs. They never trigger another
    round or prevent approval. Pass them to Build for the final report.
-   After each fix, including the last allowed round, rerun checks and request
-   a fresh review if they pass. The repair limit applies to another fix,
-   not to verification. For INCOMPLETE, obtain the missing evidence and retry review.
-   If another repair would exceed the limit, report the blocker as above.
+   After each fix, including the last allowed round, rerun affected checks and
+   request a fresh review if they pass; do not reuse pre-fix results. The
+   repair limit applies to another fix, not to verification. For INCOMPLETE,
+   obtain the missing evidence and retry review. If another repair would
+   exceed the limit, report the blocker as above.
 5. After APPROVE and passing checks, call `relay_git` with action `commit`
    and a descriptive `message`. Commit one reviewed step at a time.
-6. After all steps, run Integration verification and full project checks.
-   Confirm every acceptance criterion. Call `review` without files
-   for the combined diff and launch a fresh `relay-reviewer` for integration.
-   State the cross-step behavior, invariants, acceptance criteria and check
-   results explicitly. The final reviewer cannot see the RFC or earlier reviews.
-   Review and commit any integration repairs, then repeat the full checks
-   and combined review. Only after approval call `finish` with a summary
-   commit message to squash. Set `localOnly: true` if the user requested a
-   local result only. A successful `finish` returns control to ordinary Build.
-   Follow its delivery instructions, the project rules and the user's limits.
+6. After all steps, run Integration verification and full project checks on
+   the combined result. Confirm every acceptance criterion. Call `review`
+   without files for the combined diff and launch a fresh `relay-reviewer`
+   for integration. State the cross-step behavior, invariants, acceptance
+   criteria and check results explicitly. The final reviewer cannot see the
+   RFC or earlier reviews. Review and commit any integration repairs, then
+   repeat the full checks and combined review. Only after approval call
+   `finish` with a summary commit message to squash. Set `localOnly: true` if
+   the user requested a local result only. A successful `finish` returns
+   control to ordinary Build. Follow its delivery instructions, the project
+   rules, the user's limits and any required publication checks.
 
 Do not push or publish while Relay is active. If work fails, is cancelled,
 or cannot be isolated, stop and preserve edits and commits without delivery.

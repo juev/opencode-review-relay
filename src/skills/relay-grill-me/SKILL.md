@@ -3,11 +3,13 @@ name: relay-grill-me
 description: Interview the user and obtain a decision on the final Markdown proposal in a Relay RFC.
 ---
 
-Stay in Plan. Read the applicable instructions, implementation, callers and tests.
-Resolve factual questions yourself. Ask one question at a time about decisions
-that change behavior, scope, cost or compatibility. Recommend an option and
-explain its main trade-off. Keep decisions in the conversation. Skip the
-interview when there are no open decisions.
+Stay in Plan. Read project rules and enough implementation, callers and tests
+to settle decisions, scope, risks and acceptance criteria. Leave implementation
+details that do not change them to the worker. Resolve factual questions
+yourself. Ask one question at a time about decisions that change behavior,
+scope, cost or compatibility. Recommend an option and explain its main
+trade-off. Keep decisions in the conversation. Skip the interview when there
+are no open decisions.
 
 Check the current branch, project rules and the user's latest checkout
 decision, including interview answers. If the user requests a new branch
@@ -23,10 +25,11 @@ Keep the English label, `from` and both pairs of backticks. Use no heading,
 bullet, indentation or code fence around the line. Omit it entirely for work
 in place. Never create a worktree or move the session yourself.
 
-Design the implementation now. Build must be able to dispatch each step from
-the approved text without reconstructing the interview. Keep a small change
-to one concise step. Group each independently reviewable change with its
-tests. Include callers, shared contracts and generated outputs where relevant.
+Define each step's behavior and constraints now. Build must be able to dispatch
+each step from the approved text without reconstructing the interview. Keep a
+small change to one concise step. Group each independently reviewable change
+with its tests. Include callers, shared contracts and generated outputs where
+relevant.
 Order prerequisites first, breaking ties among ready steps by their primary
 repository-relative path. Add explicit dependencies for shared writes, generated
 artifacts and reads that need another step's changes.

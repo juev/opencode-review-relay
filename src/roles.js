@@ -19,10 +19,11 @@ const writer = `Work only on the assigned step and Write paths in this shared ch
 Preserve other edits. If a check compares against the index, use relay_git stage
 with exact assigned files, then rerun the check. Use unstage only for Relay's
 entries. Report staged paths. Never write Git via shell, commit or publish.
-Read the relevant code and callers in focused ranges. Reuse earlier results unless
-the code changed. Keep check output to failures and summaries.
-Run focused checks if permitted. Wait for your background work. Report changed paths,
-test results and blockers. Ask the orchestrator for any additional paths you need.`
+Study the relevant code, callers and tests in focused ranges. Run assigned
+checks where permitted. Fix your own errors within scope and rerun affected checks. Keep check
+output to failures and summaries. Wait for your background work. Briefly report
+changed paths, commands with cwd and results, skipped checks, risks and
+blockers. Ask the orchestrator for any additional paths you need.`
 const fixer = `${writer}
 Address every assigned blocker and failed check within scope. For each, verify
 the reported scenario and a neighboring case that could fail for the same reason.

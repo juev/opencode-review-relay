@@ -4,7 +4,7 @@ import { approvedPlan, attachReviewDiff, decision } from "../src/plugin.js"
 import { parseConfig } from "../src/config.js"
 import { guardWrite, registerRoles, reserve, skills } from "../src/roles.js"
 
-test("sharing a worker profile keeps repair and verdict instructions role-specific", () => {
+function registeredAgents() {
   const agents = new Map([["build", { system: "Local rules", permissions: [] }]])
   registerRoles({
     get: id => agents.get(id),
@@ -14,6 +14,11 @@ test("sharing a worker profile keeps repair and verdict instructions role-specif
       agents.set(id, agent)
     },
   }, parseConfig().profiles)
+  return agents
+}
+
+test("sharing a worker profile keeps repair and verdict instructions role-specific", () => {
+  const agents = registeredAgents()
   const worker = agents.get("relay-worker").system
   const fixer = agents.get("relay-fixer").system
   const reviewer = agents.get("relay-reviewer").system
@@ -22,6 +27,29 @@ test("sharing a worker profile keeps repair and verdict instructions role-specif
   assert.doesNotMatch(worker, /neighboring case/)
   assert.match(reviewer, /## Non-blocking/)
   for (const prompt of [worker, fixer]) assert.doesNotMatch(prompt, /REQUEST CHANGES/)
+})
+
+test("role and skill prompts split investigation, check reuse and mandatory gates", () => {
+  const agents = registeredAgents()
+  const normalize = text => text.replace(/\s+/g, " ")
+  const worker = normalize(agents.get("relay-worker").system)
+  const fixer = normalize(agents.get("relay-fixer").system)
+  const planner = normalize(skills["relay-grill-me"].content)
+  const orchestrator = normalize(skills["relay-orchestrator"].content)
+
+  assert.match(planner, /Leave implementation details .* to the worker/)
+  for (const prompt of [worker, fixer]) {
+    assert.match(prompt, /Run assigned checks/)
+    assert.match(prompt, /Fix your own errors .* rerun affected checks/)
+    assert.match(prompt, /commands with cwd and results, skipped checks/)
+  }
+  assert.match(orchestrator, /worker report and step diff/)
+  assert.match(orchestrator, /Reuse passing local checks/)
+  assert.match(orchestrator, /Rerun for incomplete .*changed inputs or environment/)
+  assert.match(orchestrator, /mandatory project and pre-commit checks/)
+  assert.match(orchestrator, /do not reuse pre-fix results/)
+  assert.match(orchestrator, /Integration verification and full project checks/)
+  assert.match(orchestrator, /required publication checks/)
 })
 
 test("review keeps the full untrusted patch before tool calls, including on retries", () => {
