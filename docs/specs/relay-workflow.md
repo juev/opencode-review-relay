@@ -184,6 +184,13 @@ rejects overlapping assignments and waits for background work to settle.
 The orchestrator must also account for dependencies, shared generated output
 and commands whose effects the native file hooks cannot see.
 
+Each writer may edit only the files in its assignment. If a repair needs
+another file, the orchestrator checks it against the step's approved Write
+scope. For `Final:`, it checks all approved steps. If any applicable scope
+covers the file, the orchestrator adds it to the next fixer's assignment
+without asking the user. The repair counts toward the same round limit.
+Work outside the applicable scope still requires a pause.
+
 ## Review and Git
 
 The active Build orchestrator uses `relay_git` for Git operations. Workers

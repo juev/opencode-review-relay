@@ -32,9 +32,17 @@ Use the approved step IDs, dependencies, write scopes and checks. Validate
 paths and assumptions against the execution checkout. You may adjust command
 syntax, clarify implementation details within scope or serialize more work.
 If a missing criterion, stale path or unexpected dependency prevents safe
-execution, explain the blocker. Do the same if a child needs
-broader scope or a change to an approved decision or behavior. Do not redesign
-the plan or ask for approval in Build.
+execution, explain the blocker. Pause if the work exceeds the approved scope
+or changes an approved decision or behavior. Do not redesign the plan or ask
+for approval in Build.
+
+If a child needs another file, check the approved Write scope for that step.
+For `Final:`, use the union of all approved step Write scopes. If the repair
+fits that scope and a round remains, dispatch a fresh `relay-fixer` without
+pausing or asking the user. Keep the same ID and include the additional
+`Write:` lines alongside the previous ones. For example, if lint finds a
+test file approved in S1 during integration, add it to the next `Final:`
+assignment. Preserve pending edits and rerun the failed checks.
 
 For a concrete blocker, use the native question tool with header `RFC blocked`
 and one option `Pause`. Explain the affected step, evidence, attempted repairs,
@@ -70,7 +78,7 @@ raw tool logs.
    observed results for checks the reviewer needs. Relay supplies the diff.
    Wait for the verdict before preparing another review.
 4. On REQUEST CHANGES or a failed check, send `relay-fixer` all numbered
-   blockers and failed checks together. Keep the step ID, Write lines,
+   blockers and failed checks together. Keep the step ID, updated Write lines,
    invariants and checks. Preserve each blocker's number, location, scenario,
    evidence and expected vs. actual behavior. Ask for the reported case and
    a neighboring case per blocker. Check each result against the list.

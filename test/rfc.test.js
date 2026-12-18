@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { approvedPlan, attachReviewDiff, decision } from "../src/plugin.js"
 import { parseConfig } from "../src/config.js"
-import { guardWrite, registerRoles, reserve } from "../src/roles.js"
+import { guardWrite, registerRoles, reserve, skills } from "../src/roles.js"
 
 test("sharing a worker profile keeps repair and verdict instructions role-specific", () => {
   const agents = new Map([["build", { system: "Local rules", permissions: [] }]])
@@ -108,6 +108,23 @@ test("parallel slots reject overlaps, out-of-scope moves and excess writers", ()
   const patch = patchText => guardWrite(job, { tool: "patch", input: { patchText } }, "/root", "/root")
   patch("*** Update File: a")
   assert.throws(() => patch("*** Update File: a\n*** Move to: b"), /outside/)
+})
+
+test("a fresh Final fixer can take an approved test file omitted from the first repair", () => {
+  const prompt = skills["relay-orchestrator"].content.replace(/\s+/g, " ")
+  assert.match(prompt, /For `Final:`, use the union of all approved step Write scopes/)
+  assert.match(prompt, /dispatch a fresh `relay-fixer` without pausing or asking the user/)
+
+  const { run, launch } = fixture()
+  const edit = (job, path) => guardWrite({ ...job, run }, { tool: "edit", input: { path } }, "/root", "/root")
+  const first = launch("Final", "service.go", "relay-fixer")
+  assert.throws(() => edit(first, "service_test.go"), /outside/)
+  run.active.delete(first)
+  const next = launch("Final", "service.go\nWrite: service_test.go", "relay-fixer")
+  edit(next, "service.go")
+  edit(next, "service_test.go")
+  assert.throws(() => edit(next, "other.go"), /outside/)
+  assert.equal(run.attempts.get("final"), 2)
 })
 
 test("five repairs per step and five more at integration, including re-dispatches", () => {

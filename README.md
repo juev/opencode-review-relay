@@ -57,8 +57,10 @@ Ordinary Plan and Build conversations do not start Relay.
 
 The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
 planning skill. You approve the whole visible document once. Build can run
-steps sequentially if it discovers a conflict. If the work needs a different
-design or broader scope, Build explains the blocker and asks you to pause.
+steps sequentially if it discovers a conflict. During integration, Build can
+assign a fresh fixer any file approved for a step without asking you again.
+If the work needs a different design or exceeds the approved scope, Build
+explains the blocker and asks you to pause.
 Edits stay in place.
 
 The reviewer lists all confirmed S1/S2 blockers in one pass. The fixer gets
