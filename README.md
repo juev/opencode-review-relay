@@ -81,6 +81,12 @@ visible. Relay creates the worktree through OpenCode and moves the same session
 there before starting work. The original checkout keeps its local edits.
 **Discuss** and **Cancel** create nothing.
 
+If an approved plan names a new checkout but omits the header, the
+orchestrator can still create it before the first assignment, including
+after `/rfc resume`. It uses `relay_git worktree` for a separate directory
+or `branch` to switch in place. `status` shows the current branch, HEAD
+and local changes. `fetch` refreshes branches from a configured remote.
+
 Relay must be available in the new checkout. If the move fails, Relay reports
 the cause and the worktree path when available. Check that directory before
 starting another RFC. A second approval in Build cannot resume a stopped run.
@@ -90,6 +96,12 @@ starting another RFC. A second approval in Build cannot resume a stopped run.
 You can start with staged, unstaged or untracked files. Relay reserves those
 paths for you. If an RFC needs one of them, resolve the overlap before running
 that step. Avoid editing files assigned to active workers.
+
+Some checks compare generated files against the Git index. The orchestrator,
+worker or fixer can use `relay_git stage` for the step's assigned files,
+then repeat the check. `unstage` keeps the edits and removes only Relay's
+staging. Review includes staged changes. Pausing or cancelling leaves the
+index in place.
 
 Workers share the checkout, including dependencies and build outputs. Native
 file edits follow the assigned paths. Shell commands run with the permissions

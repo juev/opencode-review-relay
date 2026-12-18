@@ -16,7 +16,9 @@ const descriptions = {
   reviewer: "Independently review an RFC diff for proven S1/S2 defects.",
 }
 const writer = `Work only on the assigned step and Write paths in this shared checkout.
-Preserve other edits. Never stage, commit, reset, change branches, create worktrees or publish.
+Preserve other edits. If a check compares against the index, use relay_git stage
+with exact assigned files, then rerun the check. Use unstage only for Relay's
+entries. Report staged paths. Never write Git via shell, commit or publish.
 Run focused checks if permitted. Wait for your background work. Report changed paths,
 test results and blockers. Ask the orchestrator for any additional paths you need.`
 
@@ -26,8 +28,8 @@ export function registerRoles(editor, profiles) {
     const base = editor.get(profile.base)
     if (!base || editor.get(id)) throw new Error(`Cannot register ${id} from ${profile.base}`)
     const reviewer = role === "reviewer"
-    const denied = ["subagent", "question", "cd", "external_directory", "artifact_publish", "relay_git"]
-    if (reviewer) denied.push("edit", "shell", "bash", "execute", "webfetch", "websearch")
+    const denied = ["subagent", "question", "cd", "external_directory", "artifact_publish"]
+    if (reviewer) denied.push("relay_git", "edit", "shell", "bash", "execute", "webfetch", "websearch")
     editor.update(id, agent => {
       agent.mode = "subagent"
       agent.hidden = false

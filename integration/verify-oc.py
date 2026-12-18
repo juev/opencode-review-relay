@@ -69,11 +69,13 @@ One output is wrong and the rest are missing.
 - Check all files have identical contents.
 ## Delivery
 {delivery}"""
+    if mode == 'relocate':
+        return plan + f'\nUse a new worktree on {BRANCH} from main.'
     return f'Relay worktree: `{BRANCH}` from `main`\n\n{plan}' if mode == 'worktree' else plan
 
 
 def execution_root():
-    if mode != 'worktree':
+    if mode not in ('worktree', 'relocate'):
         return root
     directory = run('git', 'for-each-ref', '--format=%(worktreepath)', f'refs/heads/{BRANCH}').stdout.strip()
     assert directory, f'No worktree for {BRANCH}'
@@ -203,6 +205,14 @@ def respond(req):
         finished = sum(str(m['content']).count(marker) for m in req['messages'] if m['role'] == 'user'
                        for marker in ('WRITER_DONE', 'APPROVE'))
         return reload_run(model, tools, history, replies, finished + 1)
+    if mode == 'relocate' and model in ('plan-test', 'orchestrator-test') and n:
+        if n == 1:
+            assert f'Root: {root}' in str(replies[-1])
+            return {'tool_calls': [tool('relay_git', {'action': 'worktree', 'branch': BRANCH, 'base': 'main'})]}
+        if n == 2 and 'Relay moved to the requested worktree' not in history:
+            assert not tools
+            return 'Ready to move'
+        n -= 2
     if model in ('plan-test', 'orchestrator-test') and n == 15:
         result = str(replies[-1])
         sha = run('git', '-C', execution_root(), 'rev-parse', 'HEAD').stdout.strip()
@@ -228,7 +238,7 @@ def respond(req):
                     'options': [{'label': label, 'description': label} for label in ('Implement', 'Discuss', 'Cancel')]
                 }]})]}
     if model in ('worker-test', 'fix-test'):
-        assert 'subagent' not in tools and 'relay_git' not in tools
+        assert 'subagent' not in tools and 'relay_git' in tools, tools
         if 'call_write' in history:
             if mode == 'reload' and 'Write: fixture.txt' in history:
                 # Reload while the first worker still has a live generation.
@@ -238,6 +248,10 @@ def respond(req):
                 ]}))
                 assert interrupted.wait(15), 'Worker interruption did not resume Build'
                 return None
+            if mode == 'in-place' and 'Write: fixture.txt' in history:
+                if 'call_relay_git' not in history:
+                    return {'tool_calls': [tool('relay_git', {'action': 'stage', 'files': ['fixture.txt']})]}
+                assert 'stage: ["fixture.txt"]' in str(replies[-1]), history[-500:]
             return 'WRITER_DONE'
         if mode == 'reload':
             file = next(name for name in outputs if 'Write: ' + name in history)
@@ -303,7 +317,7 @@ def guarded(req):
         return 'Fixture failed'
 
 
-for mode in ('resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
+for mode in ('relocate', 'resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
     errors, reviews, ordinary = [], [], []
     with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
         config = plugin['package'] if mode == 'default' else plugin
@@ -376,7 +390,7 @@ for mode in ('resumable', 'reload', 'in-place', 'worktree', 'local-only', 'defau
         assert run('git', 'show', ':personal').stdout == 'staged\n'
         assert (root/'personal').read_text() == 'unstaged\n'
         target = execution_root()
-        if mode == 'worktree':
+        if mode in ('worktree', 'relocate'):
             assert run('git', 'rev-parse', 'HEAD').stdout == base
             assert (root/'fixture.txt').read_text() == 'original\n' and not (root/'other.txt').exists()
             assert run('git', '-C', target, 'branch', '--show-current').stdout.strip() == BRANCH

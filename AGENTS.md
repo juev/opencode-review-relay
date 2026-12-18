@@ -74,7 +74,10 @@ proposal calls for a new worktree. Only the plugin creates it via OpenCode.
 Identify existing changes in the execution checkout before dispatch so
 reviews and commits cover only the work for this run.
 
-Only the orchestrator writes to Git during execution. After a step passes
+Use `relay_git` for Git writes. Before dispatch the orchestrator can create
+the agreed branch or worktree. Only the orchestrator can fetch or commit.
+Workers and fixers may stage or unstage their assigned paths through
+`relay_git` for checks that use the index. After a step passes
 its checks and review, commit it separately so regressions can be traced
 to that step. Wait for parallel workers to finish, then commit each step
 in sequence. Preserve unrelated edits and staged changes, including those

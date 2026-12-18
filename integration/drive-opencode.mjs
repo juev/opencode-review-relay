@@ -135,7 +135,7 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     assert.equal(result.agent, "build")
     const tools = (await messages()).filter(m => m.type === "assistant").flatMap(m => m.content.filter(p => p.type === "tool"))
     assert.equal(tools.filter(p => p.name === "question").length, 1)
-    if (mode === "worktree") {
+    if (mode === "worktree" || mode === "relocate") {
       assert.notEqual(result.location.directory, directory)
       assert.deepEqual(worktrees(), [directory, result.location.directory])
     } else {

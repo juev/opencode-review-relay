@@ -22,6 +22,48 @@ function fixture(t) {
   return { cwd, git, write }
 }
 
+test("generated files pass index checks, survive resume and stay in the reviewed diff", async t => {
+  const { cwd, git, write } = fixture(t)
+  write("user", "personal")
+  git("add", "user")
+  let run = await beginGit(cwd)
+  write("owned", "generated")
+  write("new [1]", "added")
+  const files = ["owned", "new [1]"]
+  assert.equal(git("diff", "--name-only"), "owned")
+  await assert.rejects(run.updateIndex("stage", ["owned", "user"]), /Existing user/)
+  assert.equal(git("show", ":owned"), "before")
+  await run.updateIndex("stage", files)
+  assert.equal(git("diff", "--name-only"), "")
+  const saved = run.checkpoint(new Map(files.map(file => [file, "s1"])))
+  run = await beginGit(cwd, undefined, saved)
+  const review = await run.review(files)
+  assert.match(review.diff, /\+generated/)
+  assert.match(review.diff, /\+added/)
+  write("owned", "fixed")
+  await assert.rejects(run.record(review, "stale"), /Restage/)
+  await run.updateIndex("stage", ["owned"])
+  await run.updateIndex("unstage", ["new [1]"])
+  assert.equal(git("status", "--porcelain", "--", "new [1]"), '?? "new [1]"')
+  await run.record(await run.review(files), "fixed")
+  assert.equal(git("show", "HEAD:owned"), "fixed")
+  assert.equal(git("diff", "--cached", "--name-only"), "user")
+})
+
+test("external index replacements cannot be unstaged, reviewed, restaged or resumed", async t => {
+  const { cwd, git, write } = fixture(t)
+  const run = await beginGit(cwd)
+  write("owned", "generated")
+  await run.updateIndex("stage", ["owned"])
+  const saved = run.checkpoint(new Map([["owned", "s1"]]))
+  write("owned", "personal")
+  git("add", "owned")
+  for (const action of ["stage", "unstage"]) await assert.rejects(run.updateIndex(action, ["owned"]), /entry changed/)
+  await assert.rejects(run.review(["owned"]), /entry changed/)
+  await assert.rejects(beginGit(cwd, undefined, saved), /entry changed/)
+  assert.equal(git("show", ":owned"), "personal")
+})
+
 test("step commits isolate parallel edits and squash without disturbing staged or unstaged work", async t => {
   const { cwd, git, write } = fixture(t)
   const base = git("rev-parse", "HEAD")

@@ -14,11 +14,19 @@ before assigning more work. Repeat the relevant checks and request a fresh
 review for pending changes or integration. Never reuse a pre-reload verdict
 to commit or finish.
 
-Relay has already handled any approved worktree move. Use the root reported
-by `start` for all steps, checks and reviews. Never create a worktree or move
-the session yourself. If the checkout conflicts with project rules or Relay
-stops, report the reason and any worktree path. Do not ask for a second RFC
-approval or continue with other agents.
+Compare `relay_git` action `status` with the approved checkout before dispatch.
+Use `fetch` with a configured `remote` (default `origin`) when needed. If the
+approved checkout is missing, use `worktree` for a separate directory or
+`branch` to switch in place. Supply the agreed `branch` and `base`. Never
+repeat a completed move. After requesting `worktree`, end the turn immediately.
+Relay moves the session and resumes Build. Call `start` there and use its root.
+If Relay stops, report the reason and path. Do not seek a second RFC approval.
+
+When a check compares generated files with the index, use `stage` with those
+exact assigned `files` and rerun the check. Workers and fixers can do this
+within their Write scope. `unstage` removes only Relay entries, keeping edits.
+After further edits, restage or unstage before review. Include staged paths
+in the step review. Staging never replaces review.
 
 Use the approved step IDs, dependencies, write scopes and checks. Validate
 paths and assumptions against the execution checkout. You may adjust command

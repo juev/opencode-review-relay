@@ -32,6 +32,13 @@ function containsHeader(markdown) {
   return resemblesHeader(proposalText(inline))
 }
 
+export function validCheckout(branch, base) {
+  return [branch, base].every(ref => typeof ref === "string" && /^[\w./-]+$/.test(ref) &&
+    !ref.startsWith("-") && !ref.includes("..") &&
+    ref.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"))) &&
+    branch !== "HEAD" && !branch.startsWith("refs/")
+}
+
 // Accept literal refs, not options, revision expressions or Markdown examples.
 export function worktreeIntent(plan) {
   const lines = plan.split(/\r\n?|\n/)
@@ -41,9 +48,7 @@ export function worktreeIntent(plan) {
   if (!match && !containsHeader(plan)) return
   if (!match || /[^ \t]/.test(lines[first + 1] ?? "") ||
       containsHeader(lines.slice(first + 2).join("\n")) ||
-      match.slice(1).some(ref => ref.startsWith("-") || ref.includes("..") ||
-        ref.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock"))) ||
-      match[1] === "HEAD" || match[1].startsWith("refs/")) {
+      !validCheckout(match[1], match[2])) {
     throw new Error("Expected Relay worktree: `<new-branch>` from `<starting-ref>` on the first nonblank line, followed by a blank line or end of plan")
   }
   return { branch: match[1], base: match[2] }

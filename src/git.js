@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
-import { lstatSync } from "node:fs"
-import { lstat } from "node:fs/promises"
+import { constants, lstatSync } from "node:fs"
+import { copyFile, lstat, rename, unlink } from "node:fs/promises"
 import { join, posix } from "node:path"
+import { validCheckout } from "./worktree.js"
 
 const exec = promisify(execFile)
 const digest = text => createHash("sha256").update(text).digest("hex")
@@ -22,18 +23,20 @@ export function filePath(path) {
 export async function beginGit(directory, authorize = async () => {}, saved, intent) {
   let cwd = directory
   let marker
-  const git = async (...args) => {
+  const command = async (args, extra) => {
     await authorize(args)
-    const env = marker ? { ...process.env, GIT_REFLOG_ACTION: marker } : process.env
+    const env = { ...process.env, ...extra }
+    if (marker) env.GIT_REFLOG_ACTION = marker
     return (await exec("git", ["--literal-pathspecs", ...args], { cwd, env, maxBuffer: 32 * 1024 * 1024 })).stdout
   }
+  const git = (...args) => command(args)
   cwd = (await git("rev-parse", "--show-toplevel")).trimEnd()
   const head = async () => (await git("rev-parse", "--verify", "HEAD")).trim()
   const branch = async () => (await git("rev-parse", "--symbolic-full-name", "HEAD")).trim()
   const common = (await git("rev-parse", "--path-format=absolute", "--git-common-dir")).trimEnd()
   let tip = await head()
-  const ref = await branch()
-  const base = saved?.base ?? tip
+  let ref = await branch()
+  let base = saved?.base ?? tip
   const commits = saved?.commits.slice() ?? []
   let recovered
 
@@ -46,6 +49,8 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
   const ignoreCase = (await git("config", "--type=bool", "--default=false", "core.ignorecase")).trim() === "true"
   const key = file => ignoreCase ? file.normalize("NFC").toLowerCase() : file
   const protectedPaths = new Set([...initial].map(key))
+  const staged = new Map(saved?.staged)
+  let createdBranch = saved?.createdBranch
   const checkTip = async () => {
     if (await branch() !== ref || await head() !== tip) {
       throw new Error("The checkout changed outside Relay. Keep the step commits and inspect the history.")
@@ -77,7 +82,91 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
   }
   function checkpoint(owners) {
     const pending = [...owners.keys()].map(file => [file, fingerprint(file)])
-    return { root: cwd, common, ref, base, commits: commits.slice(), initial: [...initial], pending }
+    return { root: cwd, common, ref, base, commits: commits.slice(), initial: [...initial], pending,
+      staged: [...staged], createdBranch }
+  }
+  async function entry(file, env) {
+    const row = await command(["ls-files", "--stage", "-z", "--", file], env)
+    if (row && (!/^100(644|755) [a-f0-9]+ 0\t/.test(row) || row.slice(row.indexOf("\t") + 1) !== file + "\0")) {
+      throw new Error(`Expected one regular index entry: ${file}`)
+    }
+    return row
+  }
+  async function verifyIndex(file, state) {
+    if (staged.has(file)) {
+      if (await entry(file) !== staged.get(file)) throw new Error(`Relay index entry changed: ${file}`)
+    } else if (state && state !== "??" && state[0] !== " ") {
+      throw new Error(`Unexpected staged change in ${file}`)
+    }
+  }
+  async function updateIndex(action, files) {
+    await checkTip()
+    const index = (await git("rev-parse", "--path-format=absolute", "--git-path", "index")).trimEnd()
+    // Let Git modify a private copy under its normal writer lock. Recheck
+    // ownership while locked so a permission prompt cannot race a user's add.
+    const lock = `${index}.lock`
+    await copyFile(index, lock, constants.COPYFILE_EXCL)
+    let installed = false
+    try {
+      const current = await changes()
+      for (const file of files) {
+        fingerprint(file)
+        const state = current.get(file)
+        await verifyIndex(file, state)
+        if (action === "unstage" && !staged.has(file)) throw new Error(`Not staged by Relay: ${file}`)
+        if (action === "stage" && !state) throw new Error(`No change at ${file}`)
+        await entry(file)
+      }
+      const env = { GIT_INDEX_FILE: lock }
+      const args = action === "stage" ? ["update-index", "--add", "--remove"] : ["restore", "--staged", "--source=HEAD"]
+      await command([...args, "--", ...files], env)
+      const next = new Map()
+      for (const file of files) {
+        fingerprint(file)
+        const row = await entry(file, env)
+        if (action === "stage" && await command(["diff", "--cached", "--name-only", "-z", tip, "--", file], env)) {
+          next.set(file, row)
+        }
+      }
+      await checkTip()
+      await rename(lock, index)
+      installed = true
+      for (const file of files) {
+        if (next.has(file)) staged.set(file, next.get(file))
+        else staged.delete(file)
+      }
+    } finally {
+      if (!installed) await unlink(lock)
+    }
+  }
+  async function inspect() {
+    await checkTip()
+    return { root: cwd, branch: ref.replace(/^refs\/heads\//, ""), head: tip,
+      changes: [...await changes()], relayStaged: [...staged.keys()] }
+  }
+  async function fetch(remote = "origin") {
+    await checkTip()
+    if (typeof remote !== "string" || !/^[\w][\w.-]*$/.test(remote) || !(await git("remote")).split("\n").includes(remote)) {
+      throw new Error("Specify a configured Git remote")
+    }
+    await git("fetch", "--no-tags", "--no-recurse-submodules", "--no-prune", "--", remote,
+      `+refs/heads/*:refs/remotes/${remote}/*`)
+    await checkTip()
+  }
+  async function prepareCheckout(name, start, linked) {
+    await checkTip()
+    if (!validCheckout(name, start) || createdBranch || commits.length || staged.size) {
+      throw new Error("Expected a new branch and literal base before implementation")
+    }
+    if (linked) return
+    await git("check-ref-format", "--branch", name)
+    const commit = (await git("rev-parse", "--verify", "--end-of-options", `${start}^{commit}`)).trim()
+    if (commit !== tip && (await changes()).size) throw new Error("Use a worktree to preserve local edits on a different base")
+    await git("switch", "--no-overwrite-ignore", "-c", name, commit)
+    ref = `refs/heads/${name}`
+    createdBranch = name
+    base = tip = commit
+    await checkTip()
   }
   if (saved) {
     const before = commits.at(-1)?.sha ?? base
@@ -100,6 +189,7 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
       if (paths.length !== intent.files.length || paths.some(file => !intent.files.includes(file)) ||
           digest(patch) !== intent.hash) throw new Error("Unexpected interrupted commit")
       commits.push({ step: intent.step, sha: tip })
+      for (const file of intent.files) staged.delete(file)
       recovered = "commit"
     }
     if (commits.length) {
@@ -109,9 +199,13 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
     }
     const pending = new Map(saved.pending)
     for (const [file, state] of status) {
-      if (!initial.has(file) && (!pending.has(file) || (state !== "??" && state[0] !== " "))) {
+      if (!initial.has(file) && (!pending.has(file) || (!staged.has(file) && state !== "??" && state[0] !== " "))) {
         throw new Error(`Cannot isolate change after Relay reload: ${file}`)
       }
+    }
+    for (const file of staged.keys()) {
+      if (!pending.has(file)) throw new Error(`Unassigned staged path: ${file}`)
+      await verifyIndex(file, status.get(file))
     }
     for (const [file, before] of pending) {
       if (fingerprint(file) !== before) throw new Error(`File changed during Relay reload: ${file}`)
@@ -136,6 +230,8 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
       available(file)
       const state = status.get(file)
       if (!state) throw new Error(`No change at ${file}`)
+      await verifyIndex(file, state)
+      if (staged.has(file) && state[1] !== " ") throw new Error(`Restage or unstage changes before review: ${file}`)
       if (state === "??") {
         if (!(await lstat(join(cwd, file))).isFile()) throw new Error(`Expected a regular new file: ${file}`)
         added.push(file)
@@ -147,7 +243,6 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
           diff += error.stdout
         }
       } else {
-        if (state[0] !== " ") throw new Error(`Unexpected staged change in ${file}`)
         diff += await git("diff", ...flags, tip, "--", file)
       }
     }
@@ -173,6 +268,7 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
         throw new Error("The commit includes unexpected history or paths; inspect it before continuing")
       }
       tip = actual
+      for (const file of files) staged.delete(file)
       commits.push({ step: candidate.step, sha: tip })
     } else if (commits.length > 1) {
       // The tree is identical. A conditional ref update preserves the real
@@ -185,5 +281,6 @@ export async function beginGit(directory, authorize = async () => {}, saved, int
     }
     return tip
   }
-  return { root: cwd, initial: [...initial], key, available, review, record, checkpoint, recovered, tip }
+  return { root: cwd, initial: [...initial], key, available, review, record, checkpoint, recovered,
+    inspect, fetch, prepareCheckout, updateIndex, staged, get tip() { return tip } }
 }

@@ -58,7 +58,7 @@ The first value names a new branch. The second names a starting ref that
 resolves locally in the source checkout. Both require single backticks so
 Markdown displays their literal names. Use ASCII letters, digits, `_`, `-`,
 `.` and `/` in valid Git names. Relay rejects malformed or repeated headers.
-Without a header, execution stays in the current checkout.
+Without a header, Build starts in the current checkout.
 
 After approval, Relay resolves the base, asks OpenCode to create a worktree
 and checks its Git root, shared Git directory, commit and branch. Relay moves
@@ -183,10 +183,26 @@ and commands whose effects the native file hooks cannot see.
 
 ## Review and Git
 
-Only the active Build orchestrator can call `relay_git`. It uses these actions:
+The active Build orchestrator uses `relay_git` for Git operations. Workers
+and fixers can call only `stage` and `unstage` during their assignments.
+Reviewers have no access.
 
 1. `start` records the execution baseline and the paths already changed.
    No Git snapshot or revision check runs during planning.
+   - `status` reports the Git root, branch, HEAD, paths with Git's two-column
+     status codes and the paths staged by Relay. `fetch` updates remote
+     branches from a configured `remote` (default `origin`).
+   - If the agreed checkout is missing, `branch` creates and switches to a
+     new branch in place. `worktree` creates a separate checkout through
+     OpenCode and moves the session after the turn ends. Both take `branch`
+     and a locally resolvable `base` (default `HEAD`). Choose once before
+     the first assignment. Call `start` again after a move.
+   - `stage` and `unstage` take exact `files` from one step. Writers can
+     name only paths in their own assignment. Relay serializes index writes,
+     records each staged entry and rejects external replacements on resume,
+     review or another index write. `unstage` preserves the working files.
+     After editing staged files, stage them again or unstage them. Either
+     operation invalidates the previous review.
 2. `review` takes an explicit list of changed files for one step. The next
    `relay-reviewer` receives the patch and uses `relay-code-review`. On each
    request Relay inserts the complete patch as untrusted user data after the

@@ -172,6 +172,7 @@ async function fixture(t, options = {}) {
       command: { transform }, skill: { transform: noop }, agent: { transform: noop },
       session: { ...session, hook, async synthetic(input) {
         notifications.push({ ...input, path })
+        options.notify?.(notifications.at(-1))
         notified.resolve(notifications.at(-1))
       } },
       event: { subscribe({ signal }) {
@@ -239,6 +240,80 @@ async function fixture(t, options = {}) {
   return { source, target, directory, load, approve, info, emit, model, created, worktree, permission, messages, storage,
     notifications, interrupts, move: session.move, moved: moved.promise, notified: notified.promise, sessionID, projectID, git }
 }
+
+test("Build can fetch and select the agreed branch on resume before dispatch", async t => {
+  const f = await fixture(t)
+  const git = (...args) => f.git("-C", f.directory, ...args)
+  git("remote", "add", "origin", f.directory)
+  await f.approve("## Plan\nUse branch ticket from origin/main")
+  await f.notified
+  await f.source.git("start")
+  await f.source.pause()
+  await f.source.control("resume", "resume")
+  await f.source.git("start")
+  await assert.rejects(f.source.git("fetch", { remote: "--all" }), /configured/)
+  await f.source.git("fetch")
+  await assert.rejects(f.source.git("branch", { branch: "-f" }), /literal/)
+  await f.source.git("branch", { branch: "ticket", base: "origin/main" })
+  await f.source.pause()
+  await f.source.control("resume", "resume")
+  await f.source.git("start")
+  const state = JSON.parse((await f.source.git("status")).content)
+  assert.equal(state.branch, "ticket")
+  assert.equal(state.head, git("rev-parse", "origin/main"))
+  await f.source.child("relay-worker", "S1", "output")
+  await assert.rejects(f.source.git("worktree", { branch: "late" }), /before the first/)
+})
+
+test("an explicit worktree action moves the approved Build only after its turn ends", async t => {
+  const resumed = Promise.withResolvers()
+  const f = await fixture(t, { notify(item) {
+    if (item.path === f.target) resumed.resolve(item)
+  } })
+  const target = await f.load(f.target)
+  await f.approve("## Plan\nUse a new worktree on ticket from main")
+  await f.notified
+  await f.source.git("start")
+  await f.source.git("worktree", { branch: "ticket", base: "main" })
+  assert.equal(f.created.length, 0)
+  assert.deepEqual((await f.source.context()).tools, {})
+  f.emit("session.execution.succeeded")
+  assert.equal((await resumed.promise).path, f.target)
+  await target.git("start")
+  assert.equal(f.git("-C", f.target, "branch", "--show-current"), "ticket")
+  assert.equal(f.git("-C", f.directory, "branch", "--show-current"), "main")
+  assert.equal(f.storage.size, 1)
+  await assert.rejects(f.source.git("start"), /No approved/)
+})
+
+test("parallel writers serialize scoped staging; fixer can unstage but cannot commit", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nGenerate outputs")
+  await f.notified
+  await f.source.git("start")
+  const hooks = f.source.hooks
+  const call = (step, agent = "relay-worker") => ({ sessionID: `${agent}-${step}`, agent, signal: new AbortController().signal })
+  const stage = (step, file) => hooks.relay_git({ action: "stage", files: [file] }, call(step))
+  for (const step of ["S1", "S2"]) {
+    await f.source.child("relay-worker", step, step, true)
+    writeFileSync(join(f.directory, step), step)
+  }
+  await assert.rejects(stage("S1", "S2"), /Write scope/)
+  await Promise.all([stage("S1", "S1"), stage("S2", "S2")])
+  assert.equal(f.git("-C", f.directory, "diff", "--cached", "--name-only"), "S1\nS2")
+  for (const step of ["S1", "S2"]) await hooks["experimental.idle"]({ ...call(step), background: [] })
+  await assert.rejects(stage("S1", "S1"), /No approved/)
+  await f.source.child("relay-fixer", "S1", "S1", true)
+  const fixer = call("S1", "relay-fixer")
+  for (const action of ["branch", "worktree", "fetch", "commit", "finish", "review", "status"]) {
+    await assert.rejects(hooks.relay_git({ action }, fixer), /Writers/)
+  }
+  await hooks.relay_git({ action: "unstage", files: ["S1"] }, fixer)
+  await hooks["experimental.idle"]({ ...fixer, background: [] })
+  assert.equal(f.git("-C", f.directory, "diff", "--cached", "--name-only"), "S2")
+  await f.source.git("stage", { files: ["S1"] })
+  await assert.rejects(f.source.git("commit", { message: "skip" }), /independent review/)
+})
 
 test("manual interruption preserves pending edits, requires confirmation and only one session can resume", async t => {
   const f = await fixture(t)

@@ -52,7 +52,10 @@ export function approvedPlan(choice, messages) {
 const gitInput = {
   type: "object",
   properties: {
-    action: { type: "string", enum: ["start", "review", "commit", "finish"] },
+    action: { type: "string", enum: ["start", "status", "fetch", "branch", "worktree", "stage", "unstage", "review", "commit", "finish"] },
+    branch: { type: "string", description: "New branch name for branch or worktree, before dispatch" },
+    base: { type: "string", description: "Local starting ref for branch or worktree (default HEAD)" },
+    remote: { type: "string", description: "Configured fetch remote (default origin)" },
     files: { type: "array", items: { type: "string" }, description: "Exact changed paths for a step; omit for integration" },
     message: { type: "string", description: "Commit message for commit or finish" },
     localOnly: { type: "boolean", description: "For finish: set true when the user wants only a local result" },
@@ -121,7 +124,7 @@ export const definition = {
         if (run.slot) {
           if (run.busy && !run.terminal) await run.busy
           if (run.cancelled && !run.terminal) await forget(ctx, run)
-          else if (!run.terminal && !run.recovering && !run.intent) await save(ctx, run, reason ?? "Session closed")
+          else if (!run.terminal && !run.recovering && !run.intent && !run.relocate) await save(ctx, run, reason ?? "Session closed")
           else await run.writing
         }
       } finally {
@@ -309,6 +312,11 @@ export const definition = {
       run.phase = "switching"
       await ctx.session.switchAgent({ sessionID, agent: "build" })
       if (!intent) return resume(run, plan)
+      return transfer(run, plan, intent)
+    }
+
+    async function transfer(run, plan, intent) {
+      const { sessionID } = run
       await checkSession(run, "build")
       run.tree = await createWorktree(ctx, run, intent)
       await checkSession(run, "build")
@@ -347,6 +355,21 @@ export const definition = {
         run.signal.throwIfAborted()
         const receive = receivers.get(key)
         if (!receive) throw new Error("Relay unloaded from the new worktree")
+        if (run.relocate) {
+          // Keep the source checkpoint until the target verifies the checkout
+          // and acquires its own slot. Never carry the source Git baseline over.
+          const source = run.slot
+          const release = run.release
+          run.relocate.removeCheckpoint = async () => {
+            await run.writing
+            await ctx.storage.remove(source.key)
+          }
+          run.relocate.unlock = () => {
+            activeRoots.delete(source.root)
+            release()
+          }
+          run.slot = run.git = undefined
+        }
         sessions.delete(sessionID)
         return receive(run, plan)
       } catch (error) {
@@ -370,7 +393,7 @@ export const definition = {
       run.selected = config.orchestrator
       if (config.orchestrator) {
         // A session that uses the default model may have no explicit selection.
-        run.previousModel = build.model ?? run.planningModel
+        run.previousModel ??= build.model ?? run.planningModel
         run.modelChange = ctx.session.switchModel({ sessionID, model: config.orchestrator })
         await run.modelChange
         await checkSession(run, "build")
@@ -378,13 +401,20 @@ export const definition = {
       run.signal.throwIfAborted()
       if (!run.slot) await acquire(run, checkoutSlot(ctx))
       run.signal.throwIfAborted()
+      const relocated = Boolean(run.relocate)
+      if (relocated) {
+        await run.relocate.removeCheckpoint()
+        run.relocate = undefined
+        run.signal.throwIfAborted()
+      }
       await save(ctx, run)
       run.signal.throwIfAborted()
       enableCancel(run)
       run.phase = "build"
       await ctx.session.synthetic({
         sessionID, resume: true, description: run.recovering ? "Relay · Resume RFC" : "Relay · Approved RFC",
-        text: run.recovering ? continuation(run) : `The user approved this RFC. Orchestrate its implementation now.\n\n${plan}`,
+        text: relocated ? "Relay moved to the requested worktree. Call relay_git start here and continue the approved RFC."
+          : run.recovering ? continuation(run) : `The user approved this RFC. Orchestrate its implementation now.\n\n${plan}`,
       })
     }
 
@@ -399,7 +429,8 @@ export const definition = {
 
     function receive(run, plan) {
       sessions.set(run.sessionID, run)
-      return resume(run, plan).catch(error => fail(run, error.message))
+      const unlock = run.relocate?.unlock
+      return resume(run, plan).catch(error => fail(run, error.message)).finally(unlock)
     }
 
     async function checkRecovery(run, updated) {
@@ -467,12 +498,23 @@ export const definition = {
       }
     }
 
-    async function gitAction({ action, files, message, localOnly }, call) {
+    function writer(sessionID, agent) {
+      const job = children.get(sessionID)
+      if (job && !job.review && job.agent === agent && job.run.active.has(job) &&
+          sessions.get(job.run.sessionID) === job.run) return job
+    }
+
+    async function gitAction({ action, files, message, localOnly, branch, base = "HEAD", remote }, call) {
       const { sessionID, agent } = call
-      const run = sessions.get(sessionID)
-      if (agent !== "build" || call.codemode || run?.phase !== "build") throw new Error("No approved RFC")
+      const job = writer(sessionID, agent)
+      const run = job?.run ?? sessions.get(sessionID)
+      if (call.codemode || run?.phase !== "build" || (!job && agent !== "build")) throw new Error("No approved RFC")
+      if (job && action !== "stage" && action !== "unstage") throw new Error("Writers can only stage or unstage assigned files")
+      // Disjoint writers share one Git index and one checkpoint journal.
+      while (job && run.busy) await run.busy
+      if (job && (writer(sessionID, agent) !== job || run.signal.aborted)) throw new Error("Relay assignment ended")
       if (unloading) throw new Error("Relay is reloading")
-      if (run.busy || run.active.size) throw new Error("Wait for all active Relay work to finish")
+      if (run.busy || (!job && run.active.size)) throw new Error("Wait for all active Relay work to finish")
       if (!gitInput.properties.action.enum.includes(action)) throw new Error("Unknown Relay action")
       if (run.recovering && action !== "start") throw new Error("Verify recovery with relay_git start")
       const done = Promise.withResolvers()
@@ -482,11 +524,15 @@ export const definition = {
         if (action === "start" && !run.git) {
           if (run.recovering) await checkRecovery(run)
           const git = await beginGit(directory, async args => {
+            const current = run.call
             await ctx.permission.assert({
-              sessionID, agent, action: "shell", resources: [`git ${args.join(" ")}`],
-              source: { type: "tool", messageID: run.call.messageID, id: run.call.id },
+              sessionID: current.sessionID, agent: current.agent, action: "shell", resources: [`git ${args.join(" ")}`],
+              source: { type: "tool", messageID: current.messageID, id: current.id },
             })
-            if (sessions.get(sessionID) !== run || run.call.signal.aborted) throw new Error("RFC interrupted")
+            if (sessions.get(sessionID) !== run || current.signal.aborted ||
+                (current.sessionID !== sessionID && writer(current.sessionID, current.agent)?.run !== run)) {
+              throw new Error("RFC interrupted")
+            }
           }, run.saved, run.intent)
           if (run.tree && !run.saved) {
             await verifyWorktree(ctx, run)
@@ -518,11 +564,44 @@ export const definition = {
         }
         if (!run.git) throw new Error("Call start before dispatch")
         if (action === "start") return { content: `Root: ${run.git.root}\nExisting edits: ${JSON.stringify(run.git.initial)}` }
+        if (action === "status") return { content: JSON.stringify(await run.git.inspect()) }
+        if (action === "fetch") {
+          await run.git.fetch(remote)
+          return { content: `Fetched ${remote ?? "origin"}` }
+        }
+        if (action === "branch" || action === "worktree") {
+          if (run.tree || run.attempts.size || run.owners.size || run.background) {
+            throw new Error("Select the execution checkout only before the first assignment")
+          }
+          await run.git.prepareCheckout(branch, base, action === "worktree")
+          if (action === "branch") {
+            await save(ctx, run)
+            return { content: `Switched to ${branch} from ${base}` }
+          }
+          // A native session move may wait for the current tool turn to end.
+          run.relocate = { branch, base }
+          run.phase = "relocating"
+          return { content: "End this turn now. Relay will move the session and resume Build in the new worktree." }
+        }
+        if (action === "stage" || action === "unstage") {
+          const owner = Array.isArray(files) && run.owners.get(files[0])
+          if (!owner || new Set(files).size !== files.length ||
+              files.some(file => run.owners.get(file) !== owner || (job && !job.files.has(file)))) {
+            throw new Error("Specify distinct files assigned to one step within your Write scope")
+          }
+          run.review = undefined
+          await run.git.updateIndex(action, files)
+          await save(ctx, run)
+          return { content: `${action}: ${JSON.stringify(files)}` }
+        }
         if (action === "review") {
           run.review = undefined
           const step = files ? run.owners.get(files[0]) : "final"
           if (!step || files?.some(file => run.owners.get(file) !== step)) {
             throw new Error("Review only paths assigned to one step")
+          }
+          for (const file of run.git.staged.keys()) {
+            if (run.owners.get(file) === step && !files?.includes(file)) throw new Error(`Include staged file in review: ${file}`)
           }
           run.review = await run.git.review(files)
           run.review.step = step
@@ -571,7 +650,7 @@ export const definition = {
     }))
     registrations.push(await ctx.agent.transform(editor => registerRoles(editor, config.profiles)))
     registrations.push(await ctx.tool.transform(editor => editor.add({
-      name: "relay_git", description: "Manage reviewed steps in the approved RFC. Use only as its orchestrator.",
+      name: "relay_git", description: "Manage the approved RFC. Workers and fixers may only stage or unstage assigned files.",
       input: gitInput, options: { codemode: false }, execute: gitAction,
     })))
     registrations.push(await ctx.session.hook("prompt", async ({ sessionID, messageID }) => {
@@ -579,7 +658,7 @@ export const definition = {
       const run = move?.run ?? sessions.get(sessionID)
       const turn = stopped.get(sessionID) ?? run
       turn?.prompts.add(messageID)
-      if (run?.phase === "checking" || run?.phase === "switching") {
+      if (["checking", "switching", "relocating"].includes(run?.phase)) {
         await (move?.fail ?? fail)(run, "New user input during RFC approval")
       }
     }))
@@ -607,7 +686,12 @@ export const definition = {
         input.system.push({ type: "text", text: "Relay reload: call relay_git start before continuing the approved RFC." })
         return
       }
-      if (!executing) delete input.tools.relay_git
+      if (run?.phase === "relocating") {
+        for (const name of Object.keys(input.tools)) delete input.tools[name]
+        input.system.push({ type: "text", text: "End this turn now so Relay can move the session." })
+        return
+      }
+      if (!executing && !writer(input.sessionID, input.agent)) delete input.tools.relay_git
       if (input.agent === "plan" && run?.phase === "plan") {
         run.planningModel = input.model
         input.system.push({ type: "text", text: skills["relay-grill-me"].content })
@@ -630,7 +714,7 @@ At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFix
       if (run?.phase === "restoring" || (run?.recovering && event.tool !== "relay_git")) {
         throw new Error("Verify recovery with relay_git start")
       }
-      if (moves.has(event.sessionID) || run?.phase === "switching") throw new Error("RFC handoff in progress")
+      if (moves.has(event.sessionID) || ["switching", "relocating"].includes(run?.phase)) throw new Error("RFC handoff in progress")
       if (event.tool === "subagent") {
         if (run?.phase === "build") {
           let assignment
@@ -815,6 +899,9 @@ At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFix
           // Keep consuming interrupts and moves while native operations await.
           if (run.phase === "plan" && run.choice) {
             void handoff(run).catch(error => fail(run, error.message))
+          } else if (run.phase === "relocating") {
+            run.phase = "switching"
+            void transfer(run, run.plan, run.relocate).catch(error => fail(run, error.message))
           }
           continue
         }
