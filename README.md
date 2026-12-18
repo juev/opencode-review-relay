@@ -61,6 +61,10 @@ steps sequentially if it discovers a conflict. If the work needs a different
 design or broader scope, Build explains the blocker and asks you to pause.
 Edits stay in place.
 
+The reviewer lists all confirmed S1/S2 blockers in one pass. The fixer gets
+them together and checks each reported scenario and a related case. Other
+proven defects appear under `Non-blocking` and do not trigger repairs.
+
 Each reviewer gets the complete patch before its tool history. This lets a
 provider reuse the patch across requests in that review when prompt caching
 is available.

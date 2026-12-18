@@ -46,7 +46,8 @@ a fresh child. Never retry a user interruption or bypass denied access.
 
 Give each child a self-contained assignment. Expand relevant D, I and AC
 references into their text. Include applicable project rules and prerequisite
-results. Omit unrelated steps and interview history.
+results. State each requirement once. Omit unrelated steps, transcripts and
+raw tool logs.
 
 1. Dispatch a step only after all its prerequisites have passed checks and
    review and been committed. Launch independent ready steps together only
@@ -58,7 +59,8 @@ results. Omit unrelated steps and interview history.
    invariants, acceptance criteria and verification. Begin every worker and
    fixer prompt with the complete Write scope, one `Write: path` per line.
    Start each `Write:` at column one, with no bullets or backticks. Check
-   these repository-relative paths against the step before dispatch.
+   these repository-relative paths against the step before dispatch. Follow
+   the paths with the goal, relevant constraints and checks.
    Use fresh sessions, no model overrides. Wait for all sibling results and
    background work before checking or committing. Do not poll.
 3. Check each step against its criteria. Run its verification and project checks. Call
@@ -67,8 +69,13 @@ results. Omit unrelated steps and interview history.
    decisions, invariants and acceptance criteria. Include the commands and
    observed results for checks the reviewer needs. Relay supplies the diff.
    Wait for the verdict before preparing another review.
-4. On REQUEST CHANGES or a failed check, give `relay-fixer` the same step
-   ID, defect, evidence, expected behavior, invariants, checks and Write lines.
+4. On REQUEST CHANGES or a failed check, send `relay-fixer` all numbered
+   blockers and failed checks together. Keep the step ID, Write lines,
+   invariants and checks. Preserve each blocker's number, location, scenario,
+   evidence and expected vs. actual behavior. Ask for the reported case and
+   a neighboring case per blocker. Check each result against the list.
+   Keep `Non-blocking` findings out of repairs. They never trigger another
+   round or prevent approval. Pass them to Build for the final report.
    After each fix, including the last allowed round, rerun checks and request
    a fresh review if they pass. The repair limit applies to another fix,
    not to verification. For INCOMPLETE, obtain the missing evidence and retry review.

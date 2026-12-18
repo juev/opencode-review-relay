@@ -13,14 +13,21 @@ for (const name of ["relay-grill-me", "relay-orchestrator", "relay-code-review"]
 const descriptions = {
   worker: "Implement an approved RFC step within its assigned files.",
   fixer: "Repair a reviewed RFC step within its assigned files.",
-  reviewer: "Independently review an RFC diff for proven S1/S2 defects.",
+  reviewer: "Review an RFC diff independently. Only proven S1/S2 defects block approval.",
 }
 const writer = `Work only on the assigned step and Write paths in this shared checkout.
 Preserve other edits. If a check compares against the index, use relay_git stage
 with exact assigned files, then rerun the check. Use unstage only for Relay's
 entries. Report staged paths. Never write Git via shell, commit or publish.
+Read the relevant code and callers in focused ranges. Reuse earlier results unless
+the code changed. Keep check output to failures and summaries.
 Run focused checks if permitted. Wait for your background work. Report changed paths,
 test results and blockers. Ask the orchestrator for any additional paths you need.`
+const fixer = `${writer}
+Address every assigned blocker and failed check within scope. For each, verify
+the reported scenario and a neighboring case that could fail for the same reason.
+Report the evidence per item. Leave non-blocking observations alone. If a fix
+needs a different design or wider scope, report the unresolved blocker and why.`
 
 export function registerRoles(editor, profiles) {
   for (const [role, profile] of Object.entries(profiles)) {
@@ -35,7 +42,8 @@ export function registerRoles(editor, profiles) {
       agent.hidden = false
       agent.description = descriptions[role]
       agent.model = profile.model ?? base.model
-      agent.system = [base.system, descriptions[role], reviewer ? skills["relay-code-review"].content : writer]
+      const instructions = reviewer ? skills["relay-code-review"].content : role === "fixer" ? fixer : writer
+      agent.system = [base.system, descriptions[role], instructions]
         .filter(Boolean).join("\n\n")
       agent.permissions = [...base.permissions, ...denied.map(action => ({ action, resource: "*", effect: "deny" }))]
     })

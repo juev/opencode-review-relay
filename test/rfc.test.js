@@ -2,7 +2,27 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { approvedPlan, attachReviewDiff, decision } from "../src/plugin.js"
 import { parseConfig } from "../src/config.js"
-import { guardWrite, reserve } from "../src/roles.js"
+import { guardWrite, registerRoles, reserve } from "../src/roles.js"
+
+test("sharing a worker profile keeps repair and verdict instructions role-specific", () => {
+  const agents = new Map([["build", { system: "Local rules", permissions: [] }]])
+  registerRoles({
+    get: id => agents.get(id),
+    update(id, configure) {
+      const agent = {}
+      configure(agent)
+      agents.set(id, agent)
+    },
+  }, parseConfig().profiles)
+  const worker = agents.get("relay-worker").system
+  const fixer = agents.get("relay-fixer").system
+  const reviewer = agents.get("relay-reviewer").system
+  for (const prompt of [worker, fixer, reviewer]) assert.match(prompt, /^Local rules/)
+  assert.match(fixer, /neighboring case/)
+  assert.doesNotMatch(worker, /neighboring case/)
+  assert.match(reviewer, /## Non-blocking/)
+  for (const prompt of [worker, fixer]) assert.doesNotMatch(prompt, /REQUEST CHANGES/)
+})
 
 test("review keeps the full untrusted patch before tool calls, including on retries", () => {
   const task = { role: "user", content: [{ type: "text", text: "Check correctness" }] }

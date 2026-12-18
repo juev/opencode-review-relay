@@ -164,8 +164,10 @@ Expand relevant decision, invariant and acceptance IDs into text for each
 child. Include applicable rules and prerequisite results. Workers need the
 step's context, changes, edge cases and checks. Reviewers need the scope,
 expected behavior and relevant check results. Repeat the combined criteria
-for the final reviewer. Fixers need the defect, evidence, allowed paths and checks.
-Do not rely on children seeing the interview or send them unrelated steps.
+for the final reviewer. After the Write lines, give writers the goal,
+constraints and checks. State each requirement once. Omit unrelated steps,
+transcripts and raw tool logs. Writers should read relevant ranges, reuse
+results for unchanged code and limit check output to failures and summaries.
 
 Workers, fixers and reviewers are native subagents. A role can select a
 base profile with `roles.<role>.agent` to inherit its system prompt and
@@ -210,10 +212,19 @@ Reviewers have no access.
    first user message, before tool history. If no user message remains, the
    patch goes first. This keeps the patch in a stable prefix as history grows.
    Compaction can change that prefix. Cache hits depend on the provider.
-   The reviewer reports proven S1/S2 failures with file and line evidence, the triggering
-   scenario and its consequence. The orchestrator interprets `APPROVE`,
-   `REQUEST CHANGES` or `INCOMPLETE`. Missing evidence requires another
-   review. A review does not establish that the plan or project checks passed.
+   The reviewer checks the whole scope in one pass and numbers all confirmed
+   S1/S2 blockers. Each includes the location, requirement, triggering scenario,
+   expected and actual behavior and the execution path that proves the defect.
+   Missing evidence means `INCOMPLETE` and requires another review. Otherwise,
+   blockers mean `REQUEST CHANGES` and their absence means `APPROVE`.
+   Other proven defects go under `Non-blocking` for the final report. They
+   never change the verdict or consume a repair round.
+
+   The orchestrator sends all blockers and failed checks together to the
+   fixer, preserving numbers, evidence, scenarios and expected outcomes.
+   The fixer stays within the approved scope and checks each reported case
+   and a related case. The orchestrator checks the results against the list
+   before a fresh review. Approval does not replace project or acceptance checks.
 3. `commit` records the reviewed paths only. Relay checks for changes since
    review and preserves unrelated index entries. It serializes commits even
    when workers ran concurrently.

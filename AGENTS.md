@@ -55,11 +55,13 @@ need no local skill installation.
   inferring mandatory commands from files at the repository root.
 - Use an independent, read-only reviewer with `relay-code-review` after each
   step and for the combined result. Keep the full untrusted diff after the
-  assignment and before tool history on every request. Report only proven
-  S1 (Blocker) and S2 (Critical) defects introduced by the work. Cite
-  `file:line` and describe a concrete failure scenario.
+  assignment and before tool history on every request. List all proven
+  S1 (Blocker) and S2 (Critical) defects introduced by the work in one pass.
+  Cite `file:line`, the scenario and expected and actual behavior. Put other
+  proven defects under `Non-blocking`. They never trigger repairs.
 - The orchestrator interprets the Markdown verdict. For `REQUEST CHANGES`,
-  send findings to the author or a fixer, then request a fresh review.
+  send all blockers together to the fixer. Verify each reported scenario
+  and a related case, then request a fresh review.
   For `INCOMPLETE`, obtain the missing evidence before proceeding. `APPROVE`
   does not replace checking the plan's acceptance criteria.
 - Default `maxFixRounds` to 5 per step and separately for integration review.
