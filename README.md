@@ -180,7 +180,7 @@ Relay keeps the step commits. Build inspects unfinished work, repeats the
 relevant checks and requests a fresh review before committing or squashing.
 
 Finish runs started before 0.15.0 before upgrading. Automatic reload needs
-the same server process and a replacement plugin within 30 seconds. After
+the same server process and a replacement plugin within five minutes. After
 that, use `/rfc resume`. Recovery starts in Build, after any worktree move.
 If Git history or pending files changed unexpectedly, inspect the checkout
 before retrying. Relay does not roll back your edits.

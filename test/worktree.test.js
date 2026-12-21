@@ -607,17 +607,22 @@ test("reload cannot claim a saved plan twice or revive a cancelled recovery", as
   assert.equal(f.notifications.at(-1).resume, false)
 })
 
-test("reload expires an unclaimed handoff and restores Build without reawakening it", async t => {
+test("reload expires an unclaimed handoff at five minutes without reawakening Build", async t => {
   const f = await fixture(t)
   await f.approve("## Plan\nWrite output")
   await f.notified
   await f.source.git("start")
   t.mock.timers.enable({ apis: ["setTimeout"] })
   await f.source.dispose()
-  t.mock.timers.tick(30_001)
+  t.mock.timers.tick(299_999)
+  await setImmediate()
+  assert.equal(f.notifications.length, 1)
+  assert.notDeepEqual(f.info.model, f.model)
+  t.mock.timers.tick(1)
   await setImmediate()
   assert.equal(f.storage.size, 1)
   assert.deepEqual(f.info.model, f.model)
+  assert.match(f.notifications.at(-1).text, /within 5 minutes/)
   assert.equal(f.notifications.at(-1).resume, false)
   const next = await f.load(f.directory)
   await assert.rejects(next.git("start"), /No approved/)
@@ -718,17 +723,23 @@ test("reload resumes a stopped worker in the same native child and keeps ownersh
   await next.control("cancel")
 })
 
-test("reload resumes a fixer in the same child without spending another repair round", async t => {
+test("reload can resume a fixer just before five minutes without spending another repair round", async t => {
   const f = await fixture(t, { maxFixRounds: 1 })
   await f.approve("## Plan\nWrite output")
   await f.notified
   await f.source.git("start")
   await f.source.child("relay-worker", "S1", "output")
   await f.source.child("relay-fixer", "S1", "output", true)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
   await f.source.dispose()
   assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 1)
   assert.equal(stored(f).body.failures.s1.resume.sessionID, "relay-fixer-S1")
+  t.mock.timers.tick(299_999)
+  await setImmediate()
   const next = await f.load(f.directory)
+  t.mock.timers.tick(1)
+  await setImmediate()
+  assert.equal(f.notifications.at(-1).description, "Relay · Resume RFC")
   assert.ok(f.notifications.at(-1).text.includes('"sessionID":"relay-fixer-S1"'))
   await next.git("start")
   await next.child("relay-fixer", "S1", "output", true, undefined, { sessionID: "relay-fixer-S1" })
@@ -827,7 +838,7 @@ test("explicit /rfc resume from an expired reload checkpoint reuses the recorded
   writeFileSync(join(f.directory, "output"), "partial\n")
   await f.source.dispose()
   assert.equal(stored(f).body.failures.s1.resume.sessionID, "relay-worker-S1")
-  t.mock.timers.tick(30_001)
+  t.mock.timers.tick(300_000)
   await setImmediate()
   await setImmediate()
   const next = await f.load(f.directory)
@@ -942,7 +953,7 @@ test("old checkpoints and ordinary failed children do not authorize a recorded s
   assert.ok(body.failures.s1.resume)
   delete body.failures.s1.resume
   rewriteStored(f, body, 1)
-  t.mock.timers.tick(30_001)
+  t.mock.timers.tick(300_000)
   await setImmediate()
   await setImmediate()
   const next = await f.load(f.directory)

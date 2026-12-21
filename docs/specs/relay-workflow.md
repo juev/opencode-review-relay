@@ -172,9 +172,9 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    base, step IDs and SHAs, protected paths and file metadata for pending
    assignments.
 3. One replacement at the same location can claim the checkpoint within
-   30 seconds in the same process. It consumes the live ticket and checks the record's
-   digest, session and selected orchestrator model. The checkout stays
-   reserved throughout the transfer. The stricter of the previous and
+   five minutes in the same process. It consumes the live ticket and checks
+   the record's digest, session and selected orchestrator model. The checkout
+   stays reserved throughout the transfer. The stricter of the previous and
    current limits applies.
 4. Build receives a continuation in the same session. Only `relay_git start`
    is available until verification succeeds. `start` checks

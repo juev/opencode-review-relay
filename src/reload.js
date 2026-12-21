@@ -8,6 +8,7 @@ import { resumableSessions, sameModel } from "./roles.js"
 // next instance at this location can consume a live, single-use transfer.
 const transfers = globalThis[Symbol.for("review-relay.reload.v2")] ??= new Map()
 const locks = globalThis[Symbol.for("review-relay.locks")] ??= new Set()
+const reloadGraceMinutes = 5
 export const digest = text => createHash("sha256").update(text).digest("hex")
 
 // One slot per checkout, including sessions opened in a subdirectory.
@@ -135,7 +136,7 @@ async function expire(ctx, ticket, activeRoots) {
   }
   await ctx.session.synthetic({
     sessionID, resume: false, description: "Relay stopped",
-    text: "Relay did not reload within 30 seconds. Use /rfc resume in the execution checkout.",
+    text: `Relay did not reload within ${reloadGraceMinutes} minutes. Use /rfc resume in the execution checkout.`,
   })
 }
 
@@ -150,7 +151,7 @@ export async function park(ctx, here, run, activeRoots, updated) {
   // it is installed again later. An orphaned storage value alone is inert.
   ticket.timeout = setTimeout(() => {
     expire(ctx, ticket, activeRoots).catch(error => console.warn("Relay checkpoint cleanup:", error.message))
-  }, 30_000)
+  }, reloadGraceMinutes * 60_000)
   ticket.timeout.unref?.()
 }
 
