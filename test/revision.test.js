@@ -121,6 +121,22 @@ test("revision validation keeps completed steps immutable and accepts appended c
   }), /consecutively|cannot drop existing/)
 })
 
+test("a parenthetical note after an inline code path keeps a pending file in scope", () => {
+  const file = "app/src/foliate/assets/LICENSE"
+  const revised = planText([step(1, {
+    scope: [`\`${file}\` (новый отслеживаемый файл)`, "notes (draft).md"],
+  }), step(2), step(3)])
+  assert.deepEqual(parsePlan(revised).steps[0].scopes, [file, "notes (draft).md"])
+  assert.equal(validateRevision({
+    oldPlan, proposal: proposal(revised), config, pendingOwners: [[file, "s1"]],
+  }).edition, 2)
+
+  const onlyMentioned = planText([step(1, { scope: [`\`other\` (see \`${file}\`)`] }), step(2), step(3)])
+  assert.throws(() => validateRevision({
+    oldPlan, proposal: proposal(onlyMentioned), config, pendingOwners: [[file, "s1"]],
+  }), /cannot drop pending file/)
+})
+
 test("revision validation rejects dropping pending files, references or the approved checkout", () => {
   const noPendingScope = planText([step(1), step(2, { scope: ["other"] }), step(3)])
   assert.throws(() => validateRevision({

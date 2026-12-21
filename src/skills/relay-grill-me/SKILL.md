@@ -45,6 +45,11 @@ Order prerequisites first, breaking ties among ready steps by their primary
 repository-relative path. Add explicit dependencies for shared writes, generated
 artifacts and reads that need another step's changes.
 
+In `#### Write scope`, use one bullet per file: `` - `path/to/file.ext` ``.
+Use the exact repository-relative path and end the line at the closing
+backtick. Include new files. Put labels such as “new file” and explanations
+in `#### Context` or `#### Changes`.
+
 When Relay supplies a configured strong worker, set **Worker model:** to
 `strong` for a step that warrants that model from the start. Use
 `allow-escalation` when the default is a reasonable first choice but an
@@ -98,7 +103,7 @@ each step. Do not wrap the proposal in a code fence, write a file or emit JSON.
 <verified files, symbols, callers and contracts>
 
 #### Write scope
-- <one exact repository-relative path per line, including new files>
+- `path/to/file.ext`
 
 #### Changes
 1. <specific behavior and implementation>
@@ -122,9 +127,10 @@ exact branch and base in the header. A step, prose or the approval question
 cannot substitute for it. For work in place, remove any stale header.
 Fix missing sections, duplicate IDs and gaps in each sequence (D, I, AC, S).
 Separate multiple IDs with commas. Resolve each reference; dependencies
-must point to earlier steps. Check paths against the checkout, distinguish new
-files from existing ones, and account for every conflicting write. Each step
-needs a write scope and a check. Cover every AC in a step or integration check.
+must point to earlier steps. Check that each Write scope bullet contains only
+the path and that the paths match the checkout or are planned new files.
+Account for every conflicting write. Each step needs a write scope and a check.
+Cover every AC in a step or integration check.
 Resolve outstanding design choices with the user before presenting the RFC.
 Repeat these checks after revisions.
 

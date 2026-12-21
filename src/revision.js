@@ -114,6 +114,18 @@ function stepMetadata(doc, start, end, number) {
   return metadata
 }
 
+function scopeItemPath(item) {
+  const paragraph = item.firstChild
+  const path = paragraph?.firstChild
+  const note = path?.next
+  if (paragraph?.type === "paragraph" && !paragraph.next && path?.type === "code" &&
+      note?.type === "text" && !note.next && /^[ \t]+\([^\r\n]*\)[ \t]*$/.test(note.literal)) {
+    return path.literal
+  }
+  const raw = nodeText(item)
+  return /^`[^`]+`$/.test(raw) ? raw.slice(1, -1) : raw
+}
+
 function parseSteps(doc, lines, all, sections) {
   const section = sections.get("Execution plan")
   if (!section) return []
@@ -155,11 +167,9 @@ function parseSteps(doc, lines, all, sections) {
         const line = (node.sourcepos?.[0]?.[0] ?? 1) - 1
         if (line < scopeHeading.endLine + 1 || line >= scopeEnd) continue
         for (let item = node.firstChild; item; item = item.next) {
-          const raw = nodeText(item).trim()
+          const raw = scopeItemPath(item)
           if (!raw) continue
-          let path = raw
-          if (/^`[^`]+`$/.test(path)) path = path.slice(1, -1)
-          path = filePath(path)
+          const path = filePath(raw)
           if (!scopes.includes(path)) scopes.push(path)
         }
       }

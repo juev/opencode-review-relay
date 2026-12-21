@@ -136,6 +136,11 @@ To omit an unfinished step that has no pending files, keep its ID and add
 or reassign its acceptance obligations. Build skips it in dispatch and
 excludes its write scope from final repairs.
 
+In a new or revised proposal, each `#### Write scope` item has the form
+`` - `path/to/file.ext` ``. Put explanations in Context or Changes. When
+validating a revision, Relay also accepts a plain parenthetical note after
+the backticks and checks the path inside them against pending files.
+
 Approving the revision records the new edition before Build continues. Build
 verifies the existing checkout and repeats checks and review for affected work.
 Declining the revision leaves the approved plan paused. Reload, interruption
