@@ -70,9 +70,11 @@ async function fixture(t, options = {}) {
   const directory = options.linked ? join(linked, "nested") : canonical
   const target = join(tmp, "created")
   const git = (...args) => execFileSync("git", args, { cwd: tmp, encoding: "utf8" }).trimEnd()
-  const commit = (root, message) => git("-C", root, "-c", "user.name=Relay", "-c", "user.email=relay@example.invalid",
-    "commit", "--no-gpg-sign", "-qm", message, "--allow-empty")
+  const commit = (root, message) => git("-C", root, "commit", "-qm", message, "--allow-empty")
   git("init", "-q", "-b", "main", canonical)
+  git("-C", canonical, "config", "user.name", "Relay")
+  git("-C", canonical, "config", "user.email", "relay@example.invalid")
+  git("-C", canonical, "config", "commit.gpgsign", "false")
   commit(canonical, "base")
   const instances = []
   t.after(async () => {
@@ -498,9 +500,6 @@ test("reload in a worktree keeps the step chain, expires review and drains a con
   await f.approve()
   await f.notified
   const git = (...args) => f.git("-C", f.target, ...args)
-  git("config", "user.name", "Relay")
-  git("config", "user.email", "relay@example.invalid")
-  git("config", "commit.gpgsign", "false")
   const base = git("rev-parse", "HEAD")
   await first.git("start")
   for (const step of ["S1", "S2", "S3", "S4", "S5"]) {
