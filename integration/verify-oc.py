@@ -4,6 +4,7 @@ import os
 import pathlib
 import runpy
 import shutil
+import sys
 import tempfile
 import threading
 
@@ -20,6 +21,7 @@ plugin = {'package': os.getenv('RELAY_PACKAGE', str(ROOT.parent)), 'options': {'
 strong = {'provider': 'building', 'model': 'strong-test', 'variant': 'high'}
 BRANCH = 'macos/chat-corrections'
 outputs = ['fixture.txt', 'other.txt', 'third.txt', 'fourth.txt', 'fifth.txt']
+REVISION_REQUEST = 'S2 must also create third.txt.'
 
 
 def fixture_plan():
@@ -95,6 +97,43 @@ def child(role, step, prompt, index=0):
     return tool('subagent', {'agent': 'relay-' + role, 'description': step + ': fixture', 'prompt': prompt}, index)
 
 
+def question(header, text, options, content=None):
+    calls = [tool('question', {'questions': [{
+        'header': header, 'question': text,
+        'options': [{'label': label, 'description': label} for label in options],
+    }]})]
+    return {'tool_calls': calls} if content is None else {'content': content, 'tool_calls': calls}
+
+
+def revision_run(tools, history, n, completed):
+    if not tools and n == 9 and REVISION_REQUEST in history:
+        return 'Revise S2'
+    assert 'relay_git' in tools
+    files = ['other.txt', 'third.txt']
+    if n == 9:
+        assert run('git', 'rev-parse', 'HEAD^').stdout == base
+        assert (root/'other.txt').read_text() == 'correct\n'
+        if '## Revision' in history:
+            assert tools == {'relay_git'}
+            return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
+        if REVISION_REQUEST not in history:
+            return question('RFC blocked', REVISION_REQUEST, ('Revise', 'Pause'))
+        assert 'Revise' in history
+        return 'Revise S2'
+    if n == 10:
+        return {'tool_calls': [child('fixer', 'S2', '\n'.join('Write: ' + path for path in files))]}
+    if completed < {11: 6, 13: 7, 16: 8}.get(n, 0):
+        return 'Waiting for child'
+    if n in (12, 15):
+        return {'tool_calls': [child('reviewer', 'S2' if n == 12 else 'Final', 'Check for correct output')]}
+    args = {'action': {11: 'review', 13: 'commit', 14: 'review', 16: 'finish'}[n]}
+    if n in (11, 13):
+        args['files'] = files
+    if n in (13, 16):
+        args['message'] = 'Correct all outputs'
+    return {'tool_calls': [tool('relay_git', args)]}
+
+
 def reload_run(model, tools, history, replies, completed):
     n = len(replies)
     if n == 2:
@@ -163,10 +202,10 @@ def respond(req):
     assert 'PROJECT_RELAY_RULE' in history
     if mode == 'default' and 'Relay reloaded.' in history:
         assert 'relay_git' in tools
-        if not n:
+        if not any(message['role'] == 'tool' for message in since_resume(req)):
             return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
         assert 'Root:' in str(replies[-1])
-        return 'RESUMED_IN_NEW_SESSION'
+        return 'RESUMED_IN_ORIGINAL_SESSION'
     if 'Yes, proceed' in history:
         assert model == 'plan-test'
         if n:
@@ -180,7 +219,7 @@ def respond(req):
     completed = sum(str(m['content']).count('<background-result kind="subagent"')
                     for m in req['messages'] if m['role'] == 'user')
     if mode == 'resumable' and model in ('plan-test', 'orchestrator-test'):
-        if n in (13, 14):
+        if n in (13, 14) and not (root.parent/'restarted').exists():
             if n == 13 and 'Relay reloaded.' in history:
                 assert tools == {'relay_git'}
                 return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
@@ -189,6 +228,8 @@ def respond(req):
             assert resumed_generation.wait(20)
             return None
         if 'Relay reloaded.' in history:
+            recent = since_resume(req)
+            n = sum(message['role'] == 'tool' for message in recent)
             assert 'Recorded steps' in history and 's1' in history and 's2' in history
             if n == 0:
                 assert tools == {'relay_git'}
@@ -199,7 +240,8 @@ def respond(req):
             if n == 2:
                 return {'tool_calls': [child('reviewer', 'Final', 'Check for correct output')]}
             if n == 3:
-                if not completed:
+                if not any('<background-result kind="subagent"' in str(message['content'])
+                           for message in recent if message['role'] == 'user'):
                     return 'Waiting for child'
                 assert 'APPROVE' in history
                 return {'tool_calls': [tool('relay_git', {'action': 'finish', 'message': 'Correct both outputs'})]}
@@ -217,7 +259,7 @@ def respond(req):
             assert not tools
             return 'Ready to move'
         n -= 2
-    if model in ('plan-test', 'orchestrator-test') and n == 15:
+    if model in ('plan-test', 'orchestrator-test') and n == (17 if mode == 'revision' else 15):
         result = str(replies[-1])
         sha = run('git', '-C', execution_root(), 'rev-parse', 'HEAD').stdout.strip()
         assert f'finish: {sha}' in result and 'Relay finished.' in result, result
@@ -229,6 +271,22 @@ def respond(req):
             assert 'Continue delivery' in result and 'project rules' in result and 'local-only' in result, result
         return 'RFC_COMPLETE'
     if model == 'plan-test':
+        if mode == 'revision' and REVISION_REQUEST in history:
+            if 'Correct both pending outputs' in history:
+                return 'Decision received'
+            assert 'Stay in Plan. Read' in system and 'relay_git' not in tools
+            approved, heading, pending = fixture_plan().partition('\n### S2.')
+            approved = approved.replace('AC2. other.txt contains correct.',
+                                        'AC2. other.txt and third.txt contain correct.')
+            pending = pending.replace('**Depends on:** none', '**Depends on:** S1')
+            pending = pending.replace('- other.txt\n', '- other.txt\n- third.txt\n')
+            pending = pending.replace('Write correct followed by a newline.',
+                                      'Write correct followed by a newline to both outputs.')
+            pending = pending.replace('Read other.txt and check its only line is correct.',
+                                      'Read other.txt and third.txt and check their contents are correct.')
+            plan = approved + heading + pending
+            plan += '\n\n## Revision\n- S2: Correct both pending outputs, including third.txt.'
+            return question('RFC approval', 'Implement this RFC?', ('Implement', 'Discuss', 'Cancel'), plan)
         if 'call_question' in history:
             return 'Decision received'
         assert 'Stay in Plan. Read' in system and 'relay_git' not in tools
@@ -238,11 +296,7 @@ def respond(req):
             assert 'Use a linked worktree' in history
         if mode == 'strong':
             assert 'Strong worker configured: building/strong-test#high' in system
-        return {'content': fixture_plan(),
-                'tool_calls': [tool('question', {'questions': [{
-                    'header': 'RFC approval', 'question': 'Implement this RFC?',
-                    'options': [{'label': label, 'description': label} for label in ('Implement', 'Discuss', 'Cancel')]
-                }]})]}
+        return question('RFC approval', 'Implement this RFC?', ('Implement', 'Discuss', 'Cancel'), fixture_plan())
     if model in ('worker-test', 'fix-test', 'strong-test'):
         assert 'subagent' not in tools and 'relay_git' in tools, tools
         if mode == 'strong':
@@ -269,7 +323,7 @@ def respond(req):
         if mode == 'reload':
             file = next(name for name in outputs if 'Write: ' + name in history)
             return {'tool_calls': [tool('write', {'path': file, 'content': 'correct\n'})]}
-        file = 'other.txt' if 'Write: other.txt' in history else 'fixture.txt'
+        file = next(name for name in ('third.txt', 'other.txt', 'fixture.txt') if 'Write: ' + name in history)
         content = 'broken' if file == 'fixture.txt' and model == 'worker-test' else 'correct'
         return {'tool_calls': [tool('write', {'path': file, 'content': content + '\n'})]}
     if model == 'review-test':
@@ -289,6 +343,8 @@ def respond(req):
             return {'tool_calls': [tool('read', {'path': ['AGENTS.md', 'fixture.txt'][n]})]}
         return 'REQUEST CHANGES S2 fixture.txt:1 wrong output' if '+broken' in history else 'APPROVE'
 
+    if mode == 'revision' and n >= 9:
+        return revision_run(tools, history, n, completed)
     assert model == 'orchestrator-test' and 'You are the orchestrator.' in system and 'relay_git' in tools, (model, tools)
     handoff = 'The user approved this RFC. Orchestrate its implementation now.\n\n' + fixture_plan()
     assert sum(handoff in m['content'] for m in req['messages'] if m['role'] == 'user') == 1
@@ -326,6 +382,13 @@ def respond(req):
     return {'tool_calls': [tool('relay_git', args)]}
 
 
+def since_resume(req):
+    messages = req['messages']
+    resume = max(i for i, message in enumerate(messages)
+                 if message['role'] == 'user' and 'Relay reloaded.' in str(message['content']))
+    return messages[resume + 1:]
+
+
 def guarded(req):
     try:
         return respond(req)
@@ -334,7 +397,11 @@ def guarded(req):
         return 'Fixture failed'
 
 
-for mode in ('strong', 'relocate', 'resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
+modes = ('revision', 'strong', 'relocate', 'resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default')
+requested = sys.argv[1:] or modes
+if unknown := set(requested).difference(modes):
+    raise SystemExit(f'Unknown integration mode: {", ".join(sorted(unknown))}')
+for mode in requested:
     errors, reviews, ordinary = [], [], []
     with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
         config = plugin['package'] if mode == 'default' else plugin
@@ -373,7 +440,7 @@ for mode in ('strong', 'relocate', 'resumable', 'reload', 'in-place', 'worktree'
             driver = run('node', ROOT/'drive-opencode.mjs', url, root, mode, check=False, timeout=85)
             resumed_generation.set()
         if driver.returncode or errors:
-            print(mode, errors[:3], driver.stderr[:4000], (root.parent/'opencode.log').read_text()[-1000:])
+            print(mode, errors[:3], driver.stderr[-6000:], (root.parent/'opencode.log').read_text()[-1000:])
         assert not errors and driver.returncode == 0
         assert run('git', 'branch', '--show-current').stdout == 'main\n'
         if mode == 'default':
@@ -383,15 +450,23 @@ for mode in ('strong', 'relocate', 'resumable', 'reload', 'in-place', 'worktree'
             with probe['opencode'](root, env) as url:
                 resumed = run('node', ROOT/'drive-opencode.mjs', url, root, 'restart', check=False, timeout=85)
             assert not errors and resumed.returncode == 0, (errors[:2], resumed.stderr[:2000])
-            print('Free-text approval, automatic continuation, restart, new-session resume and cancellation passed')
+            print('Free-text approval, automatic continuation, restart, same-session resume and cancellation passed')
             continue
         if mode == 'resumable':
             assert len(ordinary) == 3
+            (root.parent/'restarted').touch()
             with probe['opencode'](root, env) as url:
                 resumed = run('node', ROOT/'drive-opencode.mjs', url, root, 'complete', check=False, timeout=85)
             assert not errors and resumed.returncode == 0, (errors[:2], resumed.stderr[:2000])
         else:
             assert len(ordinary) == 4
+        if mode == 'revision':
+            assert len(reviews) == 4 and str(reviews[-1][-1]['content']).count('+correct') == 3
+            assert run('git', 'rev-parse', 'HEAD^').stdout == base
+            assert run('git', 'status', '--porcelain').stdout == 'AM personal\n'
+            assert all((root/name).read_text() == 'correct\n' for name in outputs[:3])
+            print('revision: pending edits and step commit preserved across Plan, Build and final review')
+            continue
         if mode == 'reload':
             assert len(reviews) == 6 and str(reviews[-1][-1]['content']).count('+correct') == 5
             assert run('git', 'rev-parse', 'HEAD^').stdout == base

@@ -67,7 +67,7 @@ export function lockCheckout(root) {
 
 export function decode(text, root) {
   const { version, body, hash } = JSON.parse(text)
-  if ((version !== 1 && version !== 2) || typeof body !== "string" || hash !== digest(body)) {
+  if (![1, 2, 3].includes(version) || typeof body !== "string" || hash !== digest(body)) {
     throw new Error("Invalid Relay checkpoint")
   }
   const state = JSON.parse(body)
@@ -78,9 +78,10 @@ export function decode(text, root) {
 }
 
 export function hydrate(run, state) {
-  const { git, owners, attempts, prompts, ...rest } = state
+  const { git, owners, attempts, prompts, edition = 1, extras = {}, needsRevision = false, skipped = [], ...rest } = state
   Object.assign(run, rest, {
     saved: git, owners: new Map(owners), attempts: new Map(attempts), prompts: new Set(prompts),
+    edition, extras: { ...extras }, needsRevision: Boolean(needsRevision), skipped: new Set(skipped),
   })
 }
 
@@ -96,11 +97,18 @@ export async function save(ctx, run, reason) {
     selected, limits, git, intent, retries, request, failures: run.failures, owners: [...run.owners], attempts: [...run.attempts],
     prompts: [...run.prompts], retry: run.review?.step ?? run.retry,
     routing: run.routing, escalations: run.escalations,
+    edition: run.edition ?? 1, extras: run.extras ?? {},
+    needsRevision: Boolean(run.needsRevision), revision: run.revision, skipped: [...(run.skipped ?? [])],
   })
-  // An older Relay must refuse a routed run rather than resume it on the default model.
-  const text = JSON.stringify({ version: run.routing?.profile ? 2 : 1, body, hash: digest(body) })
+  // An older Relay must refuse a routed or revised run rather than resume it
+  // with the default model or ignore the revision constraints.
+  const revised = (run.edition ?? 1) > 1 || Object.keys(run.extras ?? {}).length > 0 ||
+    Boolean(run.needsRevision) || Boolean(run.revision) || (run.skipped?.size ?? 0) > 0
+  const version = revised ? 3 : run.routing?.profile ? 2 : 1
+  const text = JSON.stringify({ version, body, hash: digest(body) })
   run.writing = Promise.resolve(run.writing).catch(() => {}).then(async () => {
     await ctx.storage.set(slot.key, text)
+    run.savedHash = digest(text)
     return text
   })
   return run.writing
@@ -167,17 +175,24 @@ export async function restore(ctx, ticket, run) {
   }
   hydrate(run, decode(text, ticket.root))
   run.slot = { root: ticket.root, key: ticket.key }
+  run.savedHash = digest(text)
 }
 
-export function continuation(run) {
+export function continuation(run, notice) {
   const { commits = [] } = run.saved ?? {}
-  return `Relay reloaded. Continue the same approved RFC. Call relay_git start to verify the checkout first.
+  const extras = run.extras ?? {}
+  const hasExtras = Object.keys(extras).length > 0
+  const skipped = [...(run.skipped ?? [])]
+  const escalations = Object.fromEntries(Object.entries(run.escalations ?? {})
+    .filter(([step]) => run.routing?.modes?.[step] === "allow-escalation"))
+  return `${notice?.opener ?? "Relay reloaded. Continue the same approved RFC. Call relay_git start to verify the checkout first."}
+Plan edition: ${run.edition ?? 1}
 Recorded steps (do not repeat): ${JSON.stringify(commits)}
-Uncommitted assignments (path, step): ${JSON.stringify([...run.owners])}
+${skipped.length ? `Skipped steps (do not dispatch): ${JSON.stringify(skipped)}\n` : ""}Uncommitted assignments (path, step): ${JSON.stringify([...run.owners])}
 Review to repeat: ${run.retry ?? "none"}. Disregard pre-reload review results for uncommitted work and integration.
-Repair rounds used: ${JSON.stringify([...run.attempts])}. Original request: ${JSON.stringify(run.request)}
+Repair rounds used: ${JSON.stringify([...run.attempts])}.${hasExtras ? ` Approved extra repairs: ${JSON.stringify(extras)}.` : ""} Original request: ${JSON.stringify(run.request)}
 Failed assignments to inspect before retrying: ${JSON.stringify(run.failures)}
-${Object.keys(run.escalations ?? {}).length ? `Escalations to keep: ${JSON.stringify(run.escalations)}\n` : ""}Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
-
+${Object.keys(escalations).length ? `Escalations in effect: ${JSON.stringify(escalations)}\n` : ""}Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
+${notice?.body ? `\n${notice.body}\n` : ""}
 ${run.plan}`
 }

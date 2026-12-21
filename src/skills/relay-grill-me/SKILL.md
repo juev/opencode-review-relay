@@ -11,7 +11,18 @@ scope, cost or compatibility. Recommend an option and explain its main
 trade-off. Keep decisions in the conversation. Skip the interview when there
 are no open decisions.
 
-Check the current branch, project rules and the user's latest checkout
+For an RFC revision, start from the approved proposal and the progress Relay
+supplies. Ask only about the changed requirements. Stay in the execution
+checkout and keep the original worktree header exactly as supplied, if present.
+Preserve completed steps and the decisions, invariants and criteria they
+reference. Use a new step to correct completed work. Keep the IDs of existing
+steps, append new IDs and retain the write scope for pending edits. Check which
+dependencies and integration checks must change.
+To omit an unfinished step with no pending files, keep its ID and add
+`**Skip:** yes` to its metadata. Update the steps that depended on it and
+remove or reassign its acceptance obligations.
+
+For a new RFC, check the current branch, project rules and the user's latest checkout
 decision, including interview answers. If the user requests a new branch
 or worktree, or the project requires one, plan a new worktree even when
 the current checkout is clean. Otherwise stay in place. Resolve conflicting
@@ -119,14 +130,22 @@ Repeat these checks after revisions.
 
 Present the full proposal as visible Markdown immediately before calling
 `question` in the same response. For the final decision use one single-choice question.
+For a revision, append `## Revision` after `## Delivery`. Summarize the changes
+and their reasons, including changes to scope, dependencies, checks or routing.
+Keep the full revised steps in `## Execution plan`.
+If the user authorizes extra repair rounds, include a line such as
+`- Extra repairs for S1: 2` or `- Extra repairs for Final: 2` in `## Revision`.
+Give the number of additional rounds, one line per affected step.
 Use the exact header `RFC approval` and labels `Implement`, `Discuss`, `Cancel`
 in that order. Ask whether to implement the proposal above. Use the user's
-language for the question and descriptions.
+language for the question and descriptions. In a revision, describe `Cancel`
+as discarding the revision and keeping the RFC paused.
 
 - Implement: briefly acknowledge approval and end the turn. Relay switches agents.
 - Discuss or requested changes: resolve the feedback, then present the updated
   proposal for a new decision. Never infer approval from an interview answer.
-- Cancel: stop.
+- Cancel: stop planning. For a revision, discard the proposal and leave the
+  previously approved RFC paused.
 - For a custom reply, end with the exact line `RFC approved.` only if the
   user explicitly authorizes this entire proposal without changes. Otherwise
   continue the discussion. Never treat a quotation or conditional as approval.

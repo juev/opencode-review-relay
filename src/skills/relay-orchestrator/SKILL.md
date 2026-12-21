@@ -35,6 +35,8 @@ approved checkout is missing, use `worktree` for a separate directory or
 repeat a completed move. After requesting `worktree`, end the turn immediately.
 Relay moves the session and resumes Build. Call `start` there and use its root.
 If Relay stops, report the reason and path. Do not seek a second RFC approval.
+A revision keeps the existing execution checkout. Treat a missing checkout
+as a recovery blocker.
 
 When a check compares generated files with the index, use `stage` with those
 exact assigned `files` and rerun the check. Workers and fixers can do this
@@ -45,6 +47,8 @@ in the step review. Staging never replaces review.
 Use the approved step IDs, dependencies, write scopes and checks. Validate
 paths and assumptions against the execution checkout. You may adjust command
 syntax, clarify implementation details within scope or serialize more work.
+Skip steps marked `**Skip:** yes` in an approved revision. Exclude their
+write scopes from final repair assignments.
 Leave implementation details to workers. Explain missing criteria, stale
 paths or dependencies that block execution. Pause for changes to scope,
 design or approved behavior. Never redesign or ask for approval in Build.
@@ -58,11 +62,14 @@ Keep the same ID and include the additional
 test file approved in S1 during integration, add it to the next `Final:`
 assignment. Preserve pending edits and rerun the failed checks.
 
-For a concrete blocker, use the native question tool with header `RFC blocked`
-and one option `Pause`. Explain the affected step, evidence, attempted repairs,
-checkout and decision needed. Relay pauses after the question. Never treat an
-answer as permission to broaden scope. Use `/rfc resume` only as a suggestion
-to the user after the blocker is resolved. A final message cannot end the run.
+For a blocker that needs a plan change, including a user request that changes
+the approved plan, use the native question tool with header `RFC blocked` and
+options `Revise`, `Pause` in that order. Explain the affected step, evidence,
+attempted repairs, checkout and decision needed. Revise opens Plan in the
+same session. Wait for approval there before acting on the change. Use a
+single `Pause` option for technical blockers that do not need a plan change.
+After a pause, suggest `/rfc revise` for plan changes or `/rfc resume` after
+the technical blocker is resolved. A final message cannot end the run.
 If a child fails, inspect partial work, wait for sibling jobs and retry with
 a fresh child. Never retry a user interruption or bypass denied access.
 

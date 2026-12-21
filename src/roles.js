@@ -98,7 +98,9 @@ export function strongProfile(profiles) {
 
 function checkWriterModel(run, input, step, config, role) {
   const mode = run.routing?.modes[step]
-  const upgraded = Boolean(run.escalations?.[step])
+  // Keep historical escalation metadata, but apply it only while the current
+  // approved step still allows escalation.
+  const upgraded = mode === "allow-escalation" && Boolean(run.escalations?.[step])
   const strong = input.agent === `${role}-strong`
   const hasStrongRole = role === "relay-worker" || Boolean(config.profiles["fixer-strong"])
   if (strong && !config.profiles["worker-strong"]) throw new Error("Strong assignments require roles.workerStrong")
@@ -127,6 +129,8 @@ export function reserve(run, input, config) {
   }
   const step = /^(S[1-9]\d*|Final):/i.exec(input.description)?.[1].toLowerCase()
   if (!step) throw new Error("Begin the description with S1:, S2:, … or Final:")
+  const skipped = run.skipped instanceof Set ? run.skipped : new Set(run.skipped ?? [])
+  if (skipped.has(step)) throw new Error(`${step.toUpperCase()}: skipped in the approved RFC`)
   const reviewer = input.agent === "relay-reviewer"
   if (run.active.size >= config.maxParallel) throw new Error("Wait for a free subagent slot")
   if (reviewer) {
@@ -162,7 +166,12 @@ export function reserve(run, input, config) {
       // An interrupted assignment hasn't completed a repair round.
       delete run.failures[step]
     } else if (fixes !== undefined || role === "relay-fixer") {
-      if ((fixes ?? 0) >= config.maxFixRounds) {
+      const extra = Number(run.extras?.[step] ?? 0)
+      const limit = config.maxFixRounds + extra
+      if (!Number.isSafeInteger(extra) || extra < 0 || !Number.isSafeInteger(limit)) {
+        throw new Error(`Invalid approved repair budget for ${step}`)
+      }
+      if ((fixes ?? 0) >= limit) {
         throw Object.assign(new Error(`Repair limit reached for ${step}. Inspect the remaining issues.`), { code: "REPAIR_LIMIT" })
       }
       run.attempts.set(step, (fixes ?? 0) + 1)

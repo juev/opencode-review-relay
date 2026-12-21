@@ -1,12 +1,12 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setImmediate } from "node:timers/promises"
 import { definition } from "../src/plugin.js"
-import { lockCheckout } from "../src/reload.js"
+import { digest, lockCheckout } from "../src/reload.js"
 import { worktreeIntent } from "../src/worktree.js"
 
 const branch = "macos/chat-corrections"
@@ -100,6 +100,8 @@ async function fixture(t, options = {}) {
   const interrupts = []
   const created = []
   const prompts = []
+  let planAnswers = 0
+  let blockCalls = 0
   const moved = Promise.withResolvers()
   const notified = Promise.withResolvers()
   const emit = (type, data) => {
@@ -116,7 +118,11 @@ async function fixture(t, options = {}) {
     async wait(input) { await options.wait?.(input) },
     async interrupt(input) {
       interrupts.push(input)
-      emit("session.execution.interrupted", { sessionID: input.sessionID })
+      const emitInterrupt = reason => emit("session.execution.interrupted", {
+        sessionID: input.sessionID, ...(reason !== undefined ? { reason } : {}),
+      })
+      if (options.deferInterrupt?.(input, emitInterrupt)) return { interrupted: true }
+      emitInterrupt(options.interruptReason)
       return { interrupted: true }
     },
     async switchModel(input) { state(input.sessionID).info.model = input.model },
@@ -206,10 +212,49 @@ async function fixture(t, options = {}) {
         if (!running) await hooks["experimental.idle"]({ sessionID: id, background: [] })
       },
       before: (tool, input = {}) => hooks["execute.before"]({ ...call, tool, input }),
-      async context() {
-        const input = { ...call, tools: { relay_git: {}, question: {}, subagent: {} }, system: [] }
+      async context(agent = "build") {
+        const input = { ...call, agent, tools: { relay_git: {}, question: {}, subagent: {} }, system: [] }
         await hooks.context(input)
         return input
+      },
+      async answerPlan(text, settings = {}) {
+        const id = settings.id ?? sessionID
+        const number = ++planAnswers
+        const messageID = settings.messageID ?? `plan-answer-${number}`
+        const questionId = settings.questionId ?? `ask-${number}`
+        const answer = settings.answer ?? "Implement"
+        const question = { header: "RFC approval", options: ["Implement", "Discuss", "Cancel"].map(label => ({ label })) }
+        const output = { answers: [[answer]] }
+        const { messages } = state(id)
+        if (!settings.keepMessage) {
+          messages.push({ type: "assistant", id: messageID, agent: "plan", content: [
+            { type: "text", text },
+            { type: "tool", name: "question", id: questionId, state: { status: "completed", metadata: output } },
+          ] })
+        }
+        await hooks["execute.after"]({ sessionID: id, agent: "plan", messageID, tool: "question",
+          id: questionId, input: { questions: [settings.question ?? question] }, status: "completed", result: { output } })
+        if (answer !== "Implement" && settings.ack) {
+          messages.push({ type: "assistant", content: [{ type: "text", text: settings.ack }] })
+        }
+        emit("session.execution.succeeded", { sessionID: id })
+        await setImmediate()
+      },
+      async block(question, answer, settings = {}) {
+        const id = settings.id ?? sessionID
+        const callId = settings.callId ?? `block-${++blockCalls}`
+        const event = {
+          sessionID: id, agent: settings.agent ?? "build", codemode: settings.codemode ?? false,
+          tool: "question", id: callId,
+          input: { questions: [{
+            header: "RFC blocked", question, multiple: settings.multiple ?? false,
+            options: (settings.options ?? ["Revise", "Pause"]).map(label => ({ label })),
+          }] },
+          status: settings.status ?? "completed",
+          result: { output: { answers: [[answer]] } },
+        }
+        await hooks["execute.after"](event)
+        await setImmediate()
       },
     }
   }
@@ -307,7 +352,7 @@ test("parallel writers serialize scoped staging; fixer can unstage but cannot co
   await assert.rejects(f.source.git("commit", { message: "skip" }), /independent review/)
 })
 
-test("direct commands preserve pending edits and only one session can resume", async t => {
+test("direct commands preserve pending edits and only the original session can resume", async t => {
   const f = await fixture(t)
   await f.approve("## Plan\nWrite output")
   await f.notified
@@ -323,13 +368,21 @@ test("direct commands preserve pending edits and only one session can resume", a
   assert.equal(status.resume, false)
   assert.match(status.text, /Paused:.*interrupted/)
   assert.match(status.text, /Pending: output/)
+  assert.match(status.text, /Plan edition: 1/)
+  assert.match(status.text, new RegExp(`Original session: ${f.sessionID}`))
+  assert.doesNotMatch(status.text, /cancel and repeat|start over/i)
   const conflict = await next.control("Fix something else")
   assert.equal(conflict.resume, false)
-  assert.match(conflict.text, /\/rfc resume.*\/rfc cancel/s)
+  assert.match(conflict.text, /\/rfc revise/)
+  assert.match(conflict.text, /Original session/)
+  const denied = await next.control("resume", "new")
+  assert.equal(denied.resume, false)
+  assert.match(denied.text, /original RFC session/)
   await assert.rejects(next.git("start"), /No approved/)
-  await Promise.all([next.control("resume"), next.control("resume", "new")])
+  await Promise.all([next.control("resume"), next.control("resume")])
   const resumed = f.notifications.filter(n => n.description === "Relay · Resume RFC")
   assert.equal(resumed.length, 1)
+  assert.equal(resumed[0].sessionID, f.sessionID)
   assert.ok(resumed[0].text.includes("output"))
   await next.hooks.relay_git({ action: "start" }, { agent: "build", sessionID: resumed[0].sessionID, signal: new AbortController().signal })
   assert.match((await next.control("resume")).text, /already running/)
@@ -343,26 +396,30 @@ test("direct commands preserve pending edits and only one session can resume", a
 test("a delayed cancel command cannot remove a replacement run or its lock", async t => {
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
+  let delay = false
   const f = await fixture(t, { beforeGet(id) {
-    if (id === "slow") {
+    if (delay && id === f.sessionID) {
+      delay = false
       entered.resolve()
       return release.promise
     }
   } })
   await f.approve("## Plan\nFirst")
   await f.notified
-  const stale = f.source.control("cancel", "slow")
+  delay = true
+  const stale = f.source.control("cancel")
   await entered.promise
   assert.throws(() => lockCheckout(f.directory), /claim checkout/)
   await f.source.control("cancel")
   await f.approve("## Plan\nSecond", "Implement", "second")
   await setImmediate()
   release.resolve()
-  assert.match((await stale).text, /RFC changed/)
+  await stale
+  assert.match(f.notifications.at(-1).text, /RFC changed/)
   assert.equal(f.storage.size, 1)
   assert.ok([...f.storage.values()][0].includes("Second"))
   assert.throws(() => lockCheckout(f.directory), /claim checkout/)
-  await f.source.control("cancel")
+  await f.source.control("cancel", "second")
   assert.equal(f.storage.size, 0)
 })
 
@@ -1142,3 +1199,833 @@ for (const change of ["different model", "unavailable profile"]) {
     await next.control("cancel")
   })
 }
+
+function revisionStep(number, options = {}) {
+  const {
+    title = `Work ${number}`, depends = "none", decisions = "D1", invariants = "I1",
+    acceptance = "AC1", worker, skip, scope = [`file-${number}`],
+  } = options
+  return [
+    `### S${number}. ${title}`, "",
+    `**Depends on:** ${depends}`,
+    `**Decisions:** ${decisions}`,
+    `**Invariants:** ${invariants}`,
+    `**Acceptance:** ${acceptance}`,
+    ...(worker ? [`**Worker model:** ${worker}`] : []),
+    ...(skip === undefined ? [] : [`**Skip:** ${skip}`]),
+    "",
+    "#### Context", `Edit file-${number}.`,
+    "#### Write scope", ...scope.map(path => `- ${path}`),
+    "#### Changes", "1. Update the file.",
+    "#### Edge cases", "- Keep existing content.",
+    "#### Verification", `- Check file-${number}.`,
+  ].join("\n")
+}
+
+function revisionPlan(steps, header = "") {
+  return `${header}# RFC: Test change
+
+## Summary
+Change outputs.
+
+## Problem
+Outputs differ.
+
+## Scope
+### Included
+- Output files
+
+### Excluded
+- Unrelated files
+
+## Decisions
+- D1. Use plain text.
+
+## Invariants
+- I1. Keep the newline.
+
+## Acceptance criteria
+- AC1. Outputs match.
+
+## Execution plan
+${steps.join("\n\n")}
+
+## Integration verification
+- Check all outputs.
+
+## Delivery
+Follow project rules.`
+}
+
+function revisionProposal(plan, delta = "- Changed the plan.") {
+  return `${plan}\n\n## Revision\n${delta}`
+}
+
+function stored(f) {
+  const text = [...f.storage.values()][0]
+  const raw = JSON.parse(text)
+  const body = JSON.parse(raw.body)
+  return { text, raw, body }
+}
+
+function rewriteStored(f, body, version) {
+  const text = JSON.stringify({ version, body: JSON.stringify(body), hash: digest(JSON.stringify(body)) })
+  f.storage.set([...f.storage.keys()][0], text)
+}
+
+async function until(check, name = "condition") {
+  for (let i = 0; i < 200; i++) {
+    const value = check()
+    if (value) return value
+    await setImmediate()
+  }
+  throw new Error(`Timed out: ${name}`)
+}
+
+test("paused revision keeps the run, commit, pending edits and applies only the approved plan", async t => {
+  const f = await fixture(t, { maxFixRounds: 1 })
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  writeFileSync(join(f.directory, "personal"), "user\n")
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "done\n")
+  await f.source.git("review", { files: ["a"] })
+  await f.source.child("relay-reviewer", "S1")
+  await f.source.git("commit", { message: "S1" })
+  const sha = f.git("-C", f.directory, "rev-parse", "HEAD")
+  await f.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(f.directory, "b"), "partial\n")
+  await f.source.pause("S2 needs a new output")
+  const paused = await f.source.control("status")
+  assert.match(paused.text, /Paused:/)
+  assert.match(paused.text, /Plan edition: 1/)
+  assert.match(paused.text, new RegExp(`Original session: ${f.sessionID}`))
+  assert.doesNotMatch(paused.text, /cancel and repeat|start over/i)
+
+  const before = stored(f).body
+  const denied = await f.source.control("revise S2 must also create c", "other")
+  assert.match(denied.text, /original RFC session/)
+  await f.source.control("revise S2 must also create c")
+  const requested = f.prompts.at(-1)
+  assert.match(requested.text, /Revise the approved RFC in place/)
+  assert.match(requested.text, /S2 must also create c/)
+  assert.match(requested.text, /"pendingEdits"/)
+  assert.match(requested.text, /"completedSteps"/)
+  assert.ok(requested.text.includes(sha))
+  const during = stored(f)
+  assert.equal(during.raw.version, 3)
+  assert.equal(during.body.id, before.id)
+  assert.equal(during.body.sessionID, f.sessionID)
+  assert.equal(during.body.edition, 1)
+  assert.equal(during.body.plan, oldPlan)
+  assert.equal(during.body.revision.required, false)
+  assert.deepEqual(during.body.owners, [["b", "s2"]])
+  assert.deepEqual(during.body.git.commits, [{ step: "s1", sha }])
+
+  const revised = revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { title: "Extend S2", depends: "S1", scope: ["b", "c"] }),
+    revisionStep(3, { title: "Create c", depends: "S2", scope: ["c"] }),
+  ])
+  await f.source.answerPlan(revisionProposal(revised, "- Added S3 to create c.\n- Extra repairs for S2: 2"), {
+    messageID: "plan-revision-1",
+  })
+  const notice = await until(() => f.notifications.find(item => item.description === "Relay · Revised RFC"), "revised RFC")
+  assert.equal(notice.sessionID, f.sessionID)
+  assert.match(notice.text, /plan edition 2/)
+  assert.match(notice.text, /Visible revision summary/)
+  assert.ok(notice.text.endsWith(revised))
+  const after = stored(f)
+  assert.equal(after.raw.version, 3)
+  assert.equal(after.body.id, before.id)
+  assert.equal(after.body.sessionID, f.sessionID)
+  assert.equal(after.body.edition, 2)
+  assert.equal(after.body.plan, revised)
+  assert.doesNotMatch(after.body.plan, /## Revision/)
+  assert.deepEqual(after.body.extras, { s2: 2 })
+  assert.deepEqual(after.body.owners, [["b", "s2"]])
+  assert.deepEqual(after.body.git.commits, [{ step: "s1", sha }])
+  assert.equal(Object.fromEntries(after.body.attempts).s2, 0)
+  assert.equal(readFileSync(join(f.directory, "a"), "utf8"), "done\n")
+  assert.equal(readFileSync(join(f.directory, "b"), "utf8"), "partial\n")
+  assert.equal(readFileSync(join(f.directory, "personal"), "utf8"), "user\n")
+  assert.equal(f.info.location.directory, f.directory)
+  assert.deepEqual(f.created, [])
+  assert.deepEqual(Object.keys((await f.source.context("build")).tools), ["relay_git"])
+  await assert.rejects(f.source.child("relay-worker", "S3", "c"), /Verify recovery/)
+  assert.match((await f.source.git("start")).content, /Existing edits: \["personal"\]/)
+  assert.equal(f.git("-C", f.directory, "rev-parse", "HEAD"), sha)
+  assert.equal(readFileSync(join(f.directory, "personal"), "utf8"), "user\n")
+  await f.source.child("relay-worker", "S3", "c")
+  const status = await f.source.control("status")
+  assert.match(status.text, /Running:/)
+  assert.match(status.text, /Plan edition: 2/)
+  assert.match(status.text, /Extra repairs: \{"s2":2\}/)
+  assert.match((await f.source.control("cancel")).text, /RFC cancelled/)
+  assert.equal(readFileSync(join(f.directory, "personal"), "utf8"), "user\n")
+  assert.equal(readFileSync(join(f.directory, "b"), "utf8"), "partial\n")
+  assert.equal(f.git("-C", f.directory, "rev-parse", "HEAD"), sha)
+})
+
+test("active revision quiesces writers and Cancel discards the draft but keeps the old checkpoint", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a", true)
+  writeFileSync(join(f.directory, "a"), "partial\n")
+  const before = stored(f).body
+  await f.source.control("revise Adjust S1")
+  assert.equal(f.info.model, f.model)
+  assert.match(f.prompts.at(-1).text, /Revise the approved RFC in place/)
+  assert.match(f.prompts.at(-1).text, /Adjust S1/)
+  assert.ok(f.interrupts.some(item => item.sessionID === "relay-worker-S1"))
+  assert.ok(f.interrupts.some(item => item.sessionID === f.sessionID))
+  const during = stored(f)
+  assert.equal(during.raw.version, 3)
+  assert.equal(during.body.id, before.id)
+  assert.equal(during.body.plan, oldPlan)
+  assert.equal(during.body.edition, 1)
+  assert.equal(during.body.revision.request, "Adjust S1")
+  assert.deepEqual(during.body.owners, [["a", "s1"]])
+  const status = await f.source.control("status")
+  assert.match(status.text, /Revising:/)
+  assert.match(status.text, /Plan edition: 1/)
+  assert.match(status.text, /Revision: pending/)
+
+  await f.source.answerPlan("", { answer: "Cancel", messageID: "plan-cancel" })
+  const paused = await until(() => f.notifications.find(item => item.description === "Relay paused"), "paused after cancel")
+  assert.match(paused.text, /Revision cancelled/)
+  assert.match(paused.text, /Plan edition 1 kept/)
+  const kept = stored(f)
+  assert.equal(kept.body.plan, oldPlan)
+  assert.equal(kept.body.edition, 1)
+  assert.equal(kept.body.revision, undefined)
+  assert.equal(kept.body.needsRevision, false)
+  assert.deepEqual(kept.body.owners, [["a", "s1"]])
+  assert.equal(readFileSync(join(f.directory, "a"), "utf8"), "partial\n")
+  assert.match((await f.source.control("status")).text, /Paused:/)
+  await f.source.control("resume")
+  const resumed = await until(() => f.notifications.findLast(item => item.description === "Relay · Resume RFC"), "resume old plan")
+  assert.ok(resumed.text.includes(oldPlan))
+  await f.source.git("start")
+  assert.deepEqual((await f.source.context("build")).tools.relay_git, {})
+  await f.source.control("cancel")
+  assert.equal(readFileSync(join(f.directory, "a"), "utf8"), "partial\n")
+})
+
+test("trusted Revise starts Plan in the same session; late quiesce interrupts do not pause it", async t => {
+  let hold = false
+  let heldInterrupt
+  const f = await fixture(t, { deferInterrupt(input, emit) {
+    if (hold) {
+      heldInterrupt = () => emit("user")
+      return true
+    }
+  } })
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "done\n")
+  await f.source.git("review", { files: ["a"] })
+  await f.source.child("relay-reviewer", "S1")
+  await f.source.git("commit", { message: "S1" })
+  const sha = f.git("-C", f.directory, "rev-parse", "HEAD")
+  await f.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(f.directory, "b"), "partial\n")
+  const before = stored(f).body
+  hold = true
+  await f.source.block("S2 must also create c", "Revise")
+  assert.equal(typeof heldInterrupt, "function")
+  assert.match(f.prompts.at(-1).text, /Revise the approved RFC in place/)
+  const during = stored(f)
+  assert.equal(during.raw.version, 3)
+  assert.equal(during.body.id, before.id)
+  assert.equal(during.body.sessionID, f.sessionID)
+  assert.equal(during.body.plan, oldPlan)
+  assert.equal(during.body.edition, 1)
+  assert.equal(during.body.needsRevision, true)
+  assert.equal(during.body.revision.required, true)
+  assert.deepEqual(during.body.owners, [["b", "s2"]])
+  assert.equal(during.body.git.commits[0].sha, sha)
+  assert.ok(!f.notifications.some(item => item.description === "Relay paused"))
+
+  hold = false
+  heldInterrupt()
+  await setImmediate()
+  await setImmediate()
+  assert.ok(!f.notifications.some(item => item.description === "Relay paused"))
+  assert.ok(stored(f).body.revision)
+  const status = await f.source.control("status")
+  assert.match(status.text, /Revising:/)
+  assert.match(status.text, /Plan edition: 1/)
+  assert.doesNotMatch(status.text, /cancel and repeat|start over/i)
+
+  const revised = revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { scope: ["b"] }),
+    revisionStep(3, { depends: "S2", scope: ["c"], title: "Create c" }),
+  ])
+  await f.source.answerPlan(revisionProposal(revised, "- Added S3."), { messageID: "blocker-revision" })
+  const notice = await until(() => f.notifications.find(item => item.description === "Relay · Revised RFC"), "blocker revised")
+  assert.equal(notice.sessionID, f.sessionID)
+  const after = stored(f)
+  assert.equal(after.raw.version, 3)
+  assert.equal(after.body.id, before.id)
+  assert.equal(after.body.edition, 2)
+  assert.equal(after.body.plan, revised)
+  assert.equal(after.body.needsRevision, false)
+  assert.equal(after.body.revision, undefined)
+  assert.deepEqual(after.body.owners, [["b", "s2"]])
+  assert.equal(after.body.git.commits[0].sha, sha)
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S3", "c")
+  await f.source.control("cancel")
+})
+
+test("Pause and untrusted blocker questions pause with the old plan and no revision", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(f.directory, "b"), "partial\n")
+  const prompts = f.prompts.length
+  await f.source.block("Technical blocker", "Revise", { codemode: true })
+  await until(() => f.notifications.find(item => item.description === "Relay paused"), "untrusted pause")
+  assert.equal(f.prompts.length, prompts)
+  let state = stored(f).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.revision, undefined)
+  assert.equal(state.needsRevision, false)
+  const resumed = await f.source.control("resume")
+  assert.equal(resumed.description, "Relay · Resume RFC")
+  await f.source.git("start")
+  await f.source.control("cancel")
+  const denied = await f.source.control("revise other")
+  assert.match(denied.text, /No unfinished/)
+
+  const g = await fixture(t)
+  await g.approve(oldPlan)
+  await g.notified
+  await g.source.git("start")
+  await g.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(g.directory, "b"), "partial\n")
+  await g.source.block("Technical only", "Pause", { options: ["Pause"] })
+  await until(() => g.notifications.find(item => item.description === "Relay paused"), "legacy pause")
+  state = stored(g).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.revision, undefined)
+  assert.equal(state.needsRevision, false)
+  const resumedPause = await g.source.control("resume")
+  assert.equal(resumedPause.description, "Relay · Resume RFC")
+  await g.source.git("start")
+  await g.source.control("cancel")
+})
+
+test("invalid, stale and repeated revision approvals keep the old plan and consume once", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(f.directory, "b"), "partial\n")
+  await f.source.control("revise Adjust S2")
+  // A stale answer reusing the initial approval message is ignored.
+  await f.source.answerPlan("", { keepMessage: true, messageID: "plan", questionId: "ask" })
+  await setImmediate()
+  let state = stored(f).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.edition, 1)
+  assert.ok(state.revision)
+  assert.ok(!f.notifications.some(item => item.description === "Relay paused"))
+
+  // Steering messages during revision stay in Plan and are not approval.
+  await f.source.hooks.prompt({ sessionID: f.sessionID, messageID: "steer-revision" })
+  f.messages.push({ type: "user", id: "steer-revision", text: "Also cover the edge case" })
+  const steer = await f.source.context("plan")
+  assert.ok(steer.system.some(item => item.text.includes("Stay in Plan")))
+  assert.ok(steer.tools.subagent)
+  assert.equal(stored(f).body.edition, 1)
+
+  // An invalid revised proposal is rejected and preserves the old plan.
+  const invalid = revisionProposal(revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"], title: "Changed" })]))
+  await f.source.answerPlan(invalid.replace("## Revision", "## Not-revision"), { messageID: "plan-invalid" })
+  const rejected = await until(() => f.notifications.find(item => item.description === "Relay paused"), "rejected revision")
+  assert.match(rejected.text, /Revision rejected/)
+  assert.match(rejected.text, /## Revision/)
+  state = stored(f).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.edition, 1)
+  assert.equal(state.revision, undefined)
+  assert.equal(state.needsRevision, false)
+  assert.deepEqual(state.owners, [["b", "s2"]])
+  assert.equal(readFileSync(join(f.directory, "b"), "utf8"), "partial\n")
+
+  // The old plan is paused and can still be resumed explicitly.
+  const resumed = await f.source.control("resume")
+  assert.equal(resumed.description, "Relay · Resume RFC")
+  await f.source.git("start")
+  await f.source.control("cancel")
+})
+
+test("revision restart persists pending state, never auto-authorizes, and old checkpoints upgrade", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "partial\n")
+  await f.source.pause("Need change")
+  await f.source.control("revise Adjust S1")
+  assert.equal(stored(f).raw.version, 3)
+  await f.source.dispose()
+  // An older checkpoint without revision fields still loads as edition 1.
+  const legacy = stored(f).body
+  delete legacy.edition
+  delete legacy.extras
+  delete legacy.skipped
+  delete legacy.needsRevision
+  delete legacy.revision
+  rewriteStored(f, legacy, 1)
+  const next = await f.load(f.directory)
+  const loaded = await next.control("status")
+  assert.match(loaded.text, /Paused:/)
+  assert.match(loaded.text, /Plan edition: 1/)
+  assert.match(loaded.text, new RegExp(`Original session: ${f.sessionID}`))
+  assert.ok(!f.notifications.some(item => item.description === "Relay · Revised RFC"))
+  const resumed = await next.control("resume")
+  assert.equal(resumed.description, "Relay · Resume RFC")
+  assert.equal(resumed.sessionID, f.sessionID)
+  await next.git("start")
+  await next.control("cancel")
+
+  // A required revision cannot be bypassed with /rfc resume after restart.
+  const g = await fixture(t)
+  await g.approve(oldPlan)
+  await g.notified
+  await g.source.git("start")
+  await g.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(g.directory, "a"), "partial\n")
+  await g.source.block("Plan change required", "Revise")
+  assert.equal(stored(g).raw.version, 3)
+  await g.source.dispose()
+  const restarted = await g.load(g.directory)
+  assert.ok(!g.notifications.some(item => item.description === "Relay · Revised RFC"))
+  const status = await restarted.control("status")
+  assert.match(status.text, /Revision required|Revision: required/)
+  const denied = await restarted.control("resume")
+  assert.match(denied.text, /Plan revision required/)
+  assert.equal(stored(g).body.plan, oldPlan)
+  await restarted.control("revise Apply required change")
+  const revised = revisionProposal(revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })]), "- Added S2.")
+  await restarted.answerPlan(revised, { messageID: "restart-revision" })
+  await until(() => g.notifications.find(item => item.description === "Relay · Revised RFC"), "restarted revision")
+  const after = stored(g)
+  assert.equal(after.raw.version, 3)
+  assert.equal(after.body.edition, 2)
+  assert.equal(after.body.needsRevision, false)
+  assert.equal(after.body.plan, revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })]))
+  await restarted.control("cancel")
+})
+
+test("approved extra repairs apply cumulatively without resetting attempts", async t => {
+  const f = await fixture(t, { maxFixRounds: 0 })
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  await f.source.pause("Need more repair rounds")
+  await f.source.control("revise Allow two more S1 repairs")
+  await f.source.answerPlan(revisionProposal(oldPlan, "- Extra repairs for S1: 2"), { messageID: "extra-1" })
+  await until(() => f.notifications.find(item => item.description === "Relay · Revised RFC"), "extra repairs revised")
+  assert.deepEqual(stored(f).body.extras, { s1: 2 })
+  await f.source.git("start")
+  await f.source.child("relay-fixer", "S1", "a")
+  await f.source.child("relay-fixer", "S1", "a")
+  await assert.rejects(f.source.child("relay-fixer", "S1", "a"), /Repair limit/)
+  const paused = await until(() => f.notifications.findLast(item =>
+    item.description === "Relay paused" && /Repair limit/.test(item.text)), "repair pause")
+  assert.match(paused.text, /Repair limit/)
+  const state = stored(f).body
+  assert.equal(Object.fromEntries(state.attempts).s1, 2)
+  assert.deepEqual(state.extras, { s1: 2 })
+  await f.source.control("cancel")
+})
+
+test("background work prevents revision in Plan, and a revised worktree header is rejected", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a", true)
+  const childID = "relay-worker-S1"
+  await f.source.hooks["experimental.idle"]({ sessionID: childID, background: [{ kind: "shell", sessionID: childID }] })
+  const prompts = f.prompts.length
+  const blocked = await f.source.control("revise Too early")
+  assert.match(blocked.text, /background/)
+  assert.equal(f.prompts.length, prompts)
+  assert.match((await f.source.control("status")).text, /Running:/)
+  await f.source.control("cancel")
+
+  const g = await fixture(t)
+  const directive = `Relay worktree: \`${branch}\` from \`main\``
+  const treePlan = revisionPlan([revisionStep(1, { scope: ["a"] })], `${directive}\n\n`)
+  const target = await g.load(g.target)
+  await g.approve(treePlan)
+  assert.equal((await g.notified).resume, true)
+  await target.git("start")
+  await target.pause("Need plan change")
+  await target.control("revise Update tree plan")
+  const moved = revisionProposal(revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })],
+    "Relay worktree: `other-branch` from `main`\n\n"), "- Added S2.")
+  await target.answerPlan(moved, { messageID: "worktree-reject" })
+  const rejected = await until(() => g.notifications.findLast(item =>
+    item.description === "Relay paused" && /Revision rejected/.test(item.text)), "worktree rejected")
+  assert.match(rejected.text, /worktree or checkout/)
+  assert.match(rejected.text, /Revision rejected/)
+  assert.equal(stored(g).body.plan, treePlan)
+  assert.equal(stored(g).body.edition, 1)
+  assert.equal(g.created.length, 1)
+  assert.equal(g.info.location.directory, g.target)
+  await target.control("cancel")
+})
+
+test("a revised standard step ignores historical escalation metadata for routing and prompts", async t => {
+  const roles = {
+    worker: { provider: "test", model: "standard" },
+    workerStrong: { provider: "test", model: "strong", variant: "high" },
+  }
+  const f = await fixture(t, { roles })
+  const oldPlan = revisionPlan([
+    revisionStep(1, { scope: ["output"], worker: "allow-escalation" }),
+    revisionStep(2, { scope: ["second"], worker: "strong" }),
+  ])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output")
+  await f.source.child("relay-worker-strong", "S1", "output", false,
+    "Write: output\nEscalation: needs stronger reasoning")
+  assert.deepEqual(stored(f).body.escalations, { s1: "needs stronger reasoning" })
+  await f.source.pause("Keep standard worker")
+  await f.source.control("revise Restore standard routing for S1")
+  const revised = revisionPlan([
+    revisionStep(1, { scope: ["output"] }),
+    revisionStep(2, { scope: ["second"], worker: "strong" }),
+  ])
+  await f.source.answerPlan(revisionProposal(revised, "- S1 uses the standard worker."), { messageID: "reroute" })
+  await until(() => f.notifications.findLast(item => item.description === "Relay · Revised RFC"), "rerouted revision")
+  const state = stored(f).body
+  assert.deepEqual(state.escalations, { s1: "needs stronger reasoning" })
+  assert.deepEqual(state.routing.modes, { s2: "strong" })
+  await f.source.git("start")
+  const context = await f.source.context("build")
+  const system = context.system.map(item => item.text).join("\n")
+  assert.match(system, /Approved worker model choices: \{"s2":"strong"\}/)
+  assert.match(system, /Escalated steps: none\./)
+  assert.doesNotMatch(system, /Escalated steps: s1/)
+  const worker = await f.source.child("relay-worker", "S1", "output")
+  assert.equal(worker, undefined)
+  await assert.rejects(f.source.child("relay-worker-strong", "S1", "output"), /approved model|strong/i)
+  await f.source.control("cancel")
+})
+
+test("revision approval is applied once and duplicate completion events cannot apply twice", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "partial\n")
+  await f.source.pause("Need change")
+  await f.source.control("revise Add S2")
+  const revised = revisionProposal(revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { scope: ["b"] }),
+  ]), "- Added S2.")
+  await f.source.answerPlan(revised, { messageID: "once" })
+  await until(() => f.notifications.find(item => item.description === "Relay · Revised RFC"), "once revised")
+  const before = stored(f).text
+  f.emit("session.execution.succeeded")
+  f.emit("session.execution.succeeded")
+  await setImmediate()
+  await setImmediate()
+  assert.equal(f.notifications.filter(item => item.description === "Relay · Revised RFC").length, 1)
+  assert.equal(stored(f).text, before)
+  assert.equal(stored(f).body.edition, 2)
+  await f.source.control("cancel")
+})
+
+test("revision refuses pending subagent launches and unresolved Git intent", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  const call = { sessionID: f.sessionID, agent: "build", signal: new AbortController().signal }
+  await f.source.hooks["execute.before"]({ ...call, tool: "subagent", id: "pending", input: {
+    agent: "relay-worker", description: "S1: task", prompt: "Write: a",
+  } })
+  const prompts = f.prompts.length
+  const pending = await f.source.control("revise Too early")
+  assert.match(pending.text, /pending subagent launch/)
+  assert.equal(f.prompts.length, prompts)
+  assert.match((await f.source.control("status")).text, /Running:/)
+  await f.source.control("cancel")
+
+  const g = await fixture(t)
+  await g.approve(oldPlan)
+  await g.notified
+  await g.source.git("start")
+  await g.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(g.directory, "a"), "partial\n")
+  await g.source.pause("Need change")
+  const body = stored(g).body
+  body.intent = { tip: g.git("-C", g.directory, "rev-parse", "HEAD"), step: "s1", files: ["a"], marker: "relay-x", hash: "bad" }
+  rewriteStored(g, body, 1)
+  const denied = await g.source.control("revise Recover first")
+  assert.match(denied.text, /unresolved Git operation/)
+  assert.equal(stored(g).body.plan, oldPlan)
+  await g.source.control("cancel")
+  assert.equal(g.storage.size, 0)
+})
+
+test("revision approval with a changed checkpoint leaves the external storage untouched", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "partial\n")
+  await f.source.pause("Need change")
+  await f.source.control("revise Adjust S1")
+  const external = JSON.stringify({ changed: "external checkpoint", version: 3 })
+  f.storage.set([...f.storage.keys()][0], external)
+  const revised = revisionProposal(revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { scope: ["b"] }),
+  ]), "- Added S2.")
+  await f.source.answerPlan(revised, { messageID: "stale-checkpoint" })
+  const rejected = await until(() => f.notifications.findLast(item =>
+    item.description === "Relay paused" && /checkpoint changed/.test(item.text)), "checkpoint mismatch")
+  assert.match(rejected.text, /checkpoint changed during revision approval/)
+  assert.equal([...f.storage.values()][0], external)
+  assert.ok(!f.notifications.some(item => item.description === "Relay · Revised RFC"))
+  const release = lockCheckout(f.directory)
+  release()
+})
+
+test("trusted Pause on a plan-change blocker keeps resume blocked until revision", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S2", "b")
+  writeFileSync(join(f.directory, "b"), "partial\n")
+  await f.source.block("Plan change needed", "Pause")
+  const paused = await until(() => f.notifications.findLast(item =>
+    item.description === "Relay paused" && /Plan change needed/.test(item.text)), "plan-change pause")
+  assert.match(paused.text, /Plan revision required/)
+  const state = stored(f).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.needsRevision, true)
+  assert.equal(state.revision, undefined)
+  assert.equal(stored(f).raw.version, 3)
+  assert.match((await f.source.control("status")).text, /Plan revision required/)
+  const denied = await f.source.control("resume")
+  assert.match(denied.text, /Plan revision required/)
+  assert.equal(stored(f).body.plan, oldPlan)
+  await f.source.control("revise Update S2")
+  assert.match(f.prompts.at(-1).text, /Revise the approved RFC in place/)
+  assert.equal(stored(f).body.plan, oldPlan)
+  await f.source.control("cancel")
+  assert.equal(f.storage.size, 0)
+})
+
+test("active revision cancels scheduled Build retries across transition and return to Build", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  f.emit("session.execution.failed", { error: { status: 503, retryAfterMs: 1000 } })
+  await setImmediate()
+  const before = f.notifications.length
+  await f.source.control("revise Add S2")
+  assert.match(f.prompts.at(-1).text, /Revise the approved RFC in place/)
+  t.mock.timers.tick(10000)
+  await setImmediate()
+  await setImmediate()
+  const during = f.notifications.slice(before)
+  assert.ok(!during.some(item => item.description === "Relay · Continue RFC"))
+  assert.ok(!during.some(item => item.description === "Relay paused"))
+  assert.ok(stored(f).body.revision)
+  assert.equal(stored(f).body.edition, 1)
+
+  const revised = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.source.answerPlan(revisionProposal(revised, "- Added S2."), { messageID: "after-retry" })
+  await until(() => f.notifications.find(item => item.description === "Relay · Revised RFC"), "revised after retry")
+  const count = f.notifications.length
+  t.mock.timers.tick(30000)
+  await setImmediate()
+  await setImmediate()
+  assert.ok(!f.notifications.slice(count).some(item => item.description === "Relay · Continue RFC"))
+  assert.equal(stored(f).body.edition, 2)
+  await f.source.control("cancel")
+})
+
+test("an in-flight Build retry stops when revision starts during its await", async t => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let delay = false
+  const f = await fixture(t, { beforeGet(id) {
+    if (delay && id === f.sessionID) {
+      delay = false
+      entered.resolve()
+      return release.promise
+    }
+  } })
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  f.emit("session.execution.failed", { error: { status: 503, retryAfterMs: 1000 } })
+  await setImmediate()
+  delay = true
+  t.mock.timers.tick(1000)
+  await entered.promise
+  const before = f.notifications.length
+  await f.source.control("revise Add S2")
+  assert.match(f.prompts.at(-1).text, /Revise the approved RFC in place/)
+  release.resolve()
+  await setImmediate()
+  await setImmediate()
+  const after = f.notifications.slice(before)
+  assert.ok(!after.some(item => item.description === "Relay · Continue RFC"))
+  assert.ok(!after.some(item => item.description === "Relay paused"))
+  assert.ok(stored(f).body.revision)
+  assert.equal(stored(f).body.edition, 1)
+  await f.source.control("cancel")
+})
+
+test("approved revision cannot silently rebind a pinned strong profile after config change", async t => {
+  const roles = {
+    worker: { provider: "test", model: "standard" },
+    workerStrong: { provider: "test", model: "strong-a", variant: "high" },
+  }
+  const f = await fixture(t, { roles })
+  const oldPlan = revisionPlan([
+    revisionStep(1, { scope: ["a"], worker: "allow-escalation" }),
+    revisionStep(2, { scope: ["b"] }),
+  ])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  writeFileSync(join(f.directory, "a"), "partial\n")
+  await f.source.pause("Adjust S2")
+  const original = stored(f).body
+  assert.ok(original.routing.profile)
+  await f.source.dispose()
+  roles.workerStrong = { ...roles.workerStrong, model: "strong-b" }
+  const next = await f.load(f.directory)
+  await next.control("revise Adjust S2 title")
+  const retained = revisionPlan([
+    revisionStep(1, { scope: ["a"], worker: "allow-escalation" }),
+    revisionStep(2, { scope: ["b"], title: "Changed S2" }),
+  ])
+  await next.answerPlan(revisionProposal(retained, "- Clarified S2."), { messageID: "pinned-mismatch" })
+  const rejected = await until(() => f.notifications.findLast(item =>
+    item.description === "Relay paused" && /strong worker profile changed/.test(item.text)), "pinned mismatch")
+  assert.match(rejected.text, /strong worker profile changed/)
+  let state = stored(f).body
+  assert.equal(state.plan, oldPlan)
+  assert.equal(state.edition, 1)
+  assert.equal(state.routing.profile, original.routing.profile)
+  assert.equal(state.revision, undefined)
+  assert.equal(state.needsRevision, false)
+  assert.ok(!f.notifications.some(item => item.description === "Relay · Revised RFC"))
+
+  await next.control("revise Drop strong routing")
+  const dropped = revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { scope: ["b"], title: "Changed S2" }),
+  ])
+  await next.answerPlan(revisionProposal(dropped, "- Use standard workers only."), { messageID: "drop-strong" })
+  await until(() => f.notifications.findLast(item => item.description === "Relay · Revised RFC"), "drop strong revised")
+  state = stored(f).body
+  assert.equal(state.edition, 2)
+  assert.equal(state.routing.profile, undefined)
+  assert.deepEqual(state.routing.modes, {})
+  assert.equal(state.plan, dropped)
+  await next.git("start")
+  await next.control("cancel")
+})
+
+test("a brand-new strong route uses the configured profile when no prior profile was pinned", async t => {
+  const roles = {
+    worker: { provider: "test", model: "standard" },
+    workerStrong: { provider: "test", model: "strong-b", variant: "high" },
+  }
+  const f = await fixture(t, { roles })
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "a")
+  await f.source.pause("Add a strong step")
+  assert.equal(stored(f).body.routing.profile, undefined)
+  await f.source.control("revise Add strong S2")
+  const planContext = await f.source.context("plan")
+  assert.match(planContext.system.map(item => item.text).join("\n"),
+    /Strong worker configured: test\/strong-b#high/)
+  const revised = revisionPlan([
+    revisionStep(1, { scope: ["a"] }),
+    revisionStep(2, { scope: ["b"], worker: "strong" }),
+  ])
+  await f.source.answerPlan(revisionProposal(revised, "- Added strong S2."), { messageID: "new-profile" })
+  await until(() => f.notifications.findLast(item => item.description === "Relay · Revised RFC"), "new profile")
+  const state = stored(f).body
+  assert.equal(state.edition, 2)
+  assert.ok(state.routing.profile)
+  assert.deepEqual(state.routing.modes, { s2: "strong" })
+  await f.source.git("start")
+  const context = await f.source.context("build")
+  assert.match(context.system.map(item => item.text).join("\n"),
+    /Approved worker model choices: \{"s2":"strong"\}/)
+  await f.source.control("cancel")
+})
+
+test("approved revision keeps the execution checkout when no assignment exists yet", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["a"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.pause("Revise before the first assignment")
+  await f.source.control("revise Add S2")
+  const revised = revisionPlan([revisionStep(1, { scope: ["a"] }), revisionStep(2, { scope: ["b"] })])
+  await f.source.answerPlan(revisionProposal(revised, "- Added S2."), { messageID: "edition-guard" })
+  await until(() => f.notifications.findLast(item => item.description === "Relay · Revised RFC"), "edition guard")
+  await f.source.git("start")
+  await assert.rejects(f.source.git("branch", { branch: "late", base: "main" }), /before the first/)
+  await assert.rejects(f.source.git("worktree", { branch: "late", base: "main" }), /before the first/)
+  assert.equal(f.created.length, 0)
+  await f.source.control("cancel")
+})

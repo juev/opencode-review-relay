@@ -74,11 +74,11 @@ Ordinary Plan and Build conversations do not start Relay.
 The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
 planning skill. Plan defines behavior, scope, risks and acceptance criteria.
 Workers investigate implementation details.
-You approve the whole visible document once. Build can run steps sequentially
+You approve each visible edition of the plan. Build can run steps sequentially
 if it discovers a conflict. During integration, Build can assign a fresh
 fixer any file approved for a step without asking you again. If the work
 needs a different design or exceeds the approved scope, Build explains the
-blocker and asks you to pause. Edits stay in place.
+blocker and offers to revise the plan in the same session.
 
 The reviewer lists all confirmed S1/S2 blockers in one pass. The fixer gets
 them together and checks each reported scenario and a related case. Other
@@ -134,20 +134,27 @@ automatic rollback.
 On failure, inspect `git status`, `git diff` and `git log`. Earlier step
 commits and unfinished edits stay in place.
 
-## Pause, resume or cancel
+## Revise or pause an RFC
+
+Choose **Revise** at a blocker or run `/rfc revise <what changed>` in the
+original session. Plan shows what changed and presents the updated proposal.
+Choose **Implement** to approve it or **Cancel** to keep the previous plan
+paused. Step commits and unfinished edits stay with the RFC. For example, if
+an import check finds another format that loses data, revise that step's
+write scope and checks before continuing to its dependent steps.
 
 Press Esc in the parent session to pause an approved Build. In the execution
-checkout, use these commands from the original session or a new parent session:
+checkout, use these commands:
 
 | Command | Result |
 | --- | --- |
-| `/rfc status` | Show the checkout, recorded steps, pending files and repair counts. |
-| `/rfc resume` | Verify the checkout and continue the saved plan in this idle session. |
-| `/rfc cancel` | Stop the run and delete its checkpoint. Keep all commits, edits and the worktree. |
+| `/rfc status` | Show the original session, plan edition, recorded steps, pending files and repair counts. |
+| `/rfc revise [request]` | Open Plan in the original session to amend the approved RFC. |
+| `/rfc resume` | Verify the checkout and continue the saved plan in the original session. |
+| `/rfc cancel` | Abandon the RFC from its original session. Keep all commits, edits and the worktree. |
 
-These commands take effect immediately. Relay shows status and errors in chat.
-If another `/rfc` finds a paused run, use `/rfc resume` to continue it or
-`/rfc cancel` and repeat the new request to start over.
+Relay shows status and errors in chat. If `/rfc` finds an unfinished run,
+return to its original session to revise or resume it.
 Relay saves the original request, approved plan and progress in
 OpenCode plugin storage until `finish` or `/rfc cancel`. Neither
 leaves a history entry in plugin storage. After a server restart, use
@@ -155,7 +162,8 @@ leaves a history entry in plugin storage. After a server restart, use
 
 If Build returns early or fails, Relay retries up to three times without
 progress, after 1, 2 and 4 seconds. It pauses when retries or repair rounds
-run out. Resuming does not reset repair counts.
+run out. Resuming or revising a plan does not reset repair counts. Use a
+revision to approve more attempts for a specific step or for final review.
 
 ## Updating Relay during an RFC
 

@@ -42,6 +42,10 @@ need no local skill installation.
   Verify the checkout and step history, preserve limits and repeat pending
   reviews. Never infer approval from Git, history or a checkpoint alone.
   Delete the checkpoint after finish or explicit `/rfc cancel`.
+- Revise an approved RFC in its original parent session and checkout.
+  Quiesce execution before switching back to Plan. Preserve the Git baseline,
+  completed steps, pending assignments and repair history. Only approval of
+  the visible revised proposal authorizes Build to use it.
 - `relay-orchestrator` checks the approved steps against the checkout, keeps
   their IDs and dependencies, and sends self-contained assignments to native
   OpenCode subagents. Pause if the design or scope must change. Use OpenCode's

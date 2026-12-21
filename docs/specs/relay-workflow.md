@@ -92,13 +92,16 @@ and Git progress before and after ref changes. The checkpoint includes the
 original request and approved proposal. A pause has no expiration. A successful
 `finish` or `/rfc cancel` removes the record, including the plan.
 
-In the execution checkout, `/rfc status` shows the recorded and pending work.
-`/rfc resume` authorizes continuation in the same or a new idle parent session.
-Relay verifies the checkpoint and rejects a second owner. `/rfc cancel`
-interrupts an active run and removes the checkpoint, preserving the worktree,
-edits and commits. These commands require no form reply. Relay shows status
-and errors in chat. A new task in an occupied checkout leaves the run intact
-and shows which commands can continue it or clear it before starting over.
+In the execution checkout, `/rfc status` shows the original session, plan edition
+and recorded and pending work. `/rfc resume` authorizes continuation in the
+original idle parent session. Relay verifies the checkpoint and rejects a
+second owner. `/rfc cancel` in the original session interrupts an active run and
+removes the checkpoint, preserving the worktree, edits and commits.
+These commands require no form reply. Relay shows status and errors in chat.
+A new task in an occupied checkout leaves the run intact; revise or resume it
+from the original session. If the original session or execution checkout
+is missing, Relay cannot continue the run there. Status still identifies
+the recorded session when Relay can read the checkpoint.
 
 An interrupted parent pauses. An early return without background work or a
 transient provider failure schedules a continuation after 1, 2, then 4 seconds
@@ -113,6 +116,36 @@ On resume it checks the actual result against the journal. A verified commit
 counts once. A verified squash closes the RFC without another rewrite or
 publication. An unchanged tip requires fresh verification. Ambiguous history
 or edits outside the checkpoint prevent execution.
+
+## Revising an approved RFC
+
+Use `/rfc revise [request]` or choose **Revise** in an `RFC blocked` question.
+Relay stops execution before switching the original session to Plan and keeps
+the checkout reserved. Plan receives the approved proposal, recorded steps
+and pending assignments. It shows the full proposal and a `Revision` section
+describing the change immediately before the native approval question.
+
+Retain step IDs, completed steps and their requirements. Use a new step to
+correct completed work. Preserve ownership of pending files and include them
+in the revised write scope. The checkout and Git baseline stay the same.
+Plan rechecks dependencies, overlapping writes and acceptance coverage.
+To omit an unfinished step that has no pending files, keep its ID and add
+`**Skip:** yes` to its metadata. Update steps that depended on it and remove
+or reassign its acceptance obligations. Build skips it in dispatch and
+excludes its write scope from final repairs.
+
+Approving the revision records the new edition before Build continues. Build
+verifies the existing checkout and repeats checks and review for affected work.
+Declining the revision leaves the approved plan paused. Reload, interruption
+and restart cannot turn a draft or an old answer into approval.
+When Build reports a blocker that needs a plan change, `/rfc resume` remains
+blocked until the revision is approved. A technical pause can resume the
+current edition once the blocker is resolved.
+
+Repair usage carries over by step and for final review. Extra attempts require
+explicit approval in the revised proposal. In `## Revision`, write
+`- Extra repairs for S1: 2` to add two rounds to S1, or use `Final` for
+integration review. Include only newly requested rounds.
 
 ## Automatic reload during Build
 
@@ -300,9 +333,10 @@ Reviewers have no access.
    Otherwise Build follows project rules, including required publication
    checks, and the user's instructions. RFC approval alone does not authorize
    publication.
-For a blocker, Build asks a question with the header `RFC blocked`. Relay
-pauses after the question. Report the reason, checkout path, attempted
-repairs and remaining issues. Check the last allowed
+For a blocker, Build asks a question with the header `RFC blocked`. Offer
+`Revise` and `Pause` when the plan needs to change, or just `Pause` for a
+technical blocker. Report the reason, checkout path, attempted repairs and
+remaining issues. Check the last allowed
 fix and request fresh review if checks pass. The default budget allows five
 repairs per step and five for integration. Reusing an existing step ID for more
 work counts as a repair unless retrying a failed assignment.
