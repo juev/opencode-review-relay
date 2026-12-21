@@ -34,6 +34,97 @@ needs a different design or wider scope, report the unresolved blocker and why.`
 const writers = new Set(["relay-worker", "relay-fixer", "relay-worker-strong", "relay-fixer-strong"])
 export const isWriterRole = agent => writers.has(agent)
 
+function assignmentStep(input) {
+  return /^(S[1-9]\d*|Final):/i.exec(input.description)?.[1].toLowerCase()
+}
+
+function writeFiles(input) {
+  const files = new Set()
+  for (const match of input.prompt.matchAll(/^Write: (.+)$/gm)) files.add(filePath(match[1].trim()))
+  return files
+}
+
+function sameFiles(files, expected) {
+  return Array.isArray(expected) && expected.length === files.size &&
+    new Set(expected).size === expected.length &&
+    expected.every(file => typeof file === "string" && files.has(file))
+}
+
+export function sameModel(actual, expected) {
+  return actual?.id === expected?.id && actual?.providerID === expected?.providerID && actual?.variant === expected?.variant
+}
+
+function timestamp(value) {
+  return value instanceof Date ? value.toISOString()
+    : typeof value === "number" || typeof value === "string" ? value : undefined
+}
+
+export function timeSnapshot(time) {
+  if (!time || typeof time !== "object") return
+  const updated = timestamp(time.updated)
+  if (updated === undefined || updated === "") return
+  const snapshot = { updated }
+  for (const key of ["busy", "idle"]) {
+    const value = timestamp(time[key])
+    if (value !== undefined) snapshot[key] = value
+  }
+  return snapshot
+}
+
+export function sameTime(actual, expected) {
+  if (!expected || typeof expected !== "object") return false
+  const current = timeSnapshot(actual)
+  if (!current || current.updated !== expected.updated) return false
+  return ["busy", "idle"].every(key => (current[key] ?? null) === (expected[key] ?? null))
+}
+
+function profileModel(config, agent) {
+  return config.profiles[agent.replace(/^relay-/, "")]?.model
+}
+
+function resumeRecord(run, step, failure) {
+  const meta = failure?.resume
+  if (!meta || typeof meta !== "object" || typeof meta.sessionID !== "string" || !meta.sessionID ||
+      meta.runID !== run.id || meta.edition !== (run.edition ?? 1) ||
+      meta.parentID !== run.sessionID || meta.step !== step || meta.agent !== failure.agent ||
+      !isWriterRole(meta.agent) || !Array.isArray(meta.files) || meta.files.length !== failure.files?.length ||
+      !sameFiles(new Set(meta.files), failure.files) ||
+      typeof meta.model?.id !== "string" || typeof meta.model?.providerID !== "string" ||
+      !timeSnapshot(meta.time)) return
+  return meta
+}
+
+// Return trusted reload metadata only for the exact assignment it was saved
+// for. The caller separately verifies the native child session and idle state.
+export function resumeTarget(run, input, config) {
+  if (!input.sessionID) return
+  if (input.model || !isWriterRole(input.agent)) {
+    throw new Error("Use a fresh Relay subagent without overriding its model")
+  }
+  if (!run.git || run.busy) throw new Error("Wait for relay_git start to complete")
+  const step = assignmentStep(input)
+  if (!step) throw new Error("Begin the description with S1:, S2:, … or Final:")
+  const files = writeFiles(input)
+  if (!files.size) throw new Error("Include a Write: path line per file")
+  const meta = resumeRecord(run, step, run.failures?.[step])
+  const model = profileModel(config, input.agent)
+  if (!meta || meta.sessionID !== input.sessionID || meta.agent !== input.agent ||
+      !sameFiles(files, meta.files) || (model && !sameModel(meta.model, model))) {
+    throw new Error(`${step.toUpperCase()}: recorded subagent session is not authorized for this assignment. Retry with a fresh Relay subagent.`)
+  }
+  return meta
+}
+
+export function resumableSessions(run) {
+  const entries = []
+  for (const [step, failure] of Object.entries(run.failures ?? {})) {
+    const meta = resumeRecord(run, step, failure)
+    if (!meta) continue
+    entries.push({ step, agent: meta.agent, model: meta.model, files: meta.files, sessionID: meta.sessionID })
+  }
+  return entries
+}
+
 export function registerRoles(editor, profiles) {
   for (const [name, profile] of Object.entries(profiles)) {
     const id = `relay-${name}`
@@ -122,12 +213,18 @@ function checkWriterModel(run, input, step, config, role) {
   }
 }
 
-export function reserve(run, input, config) {
+export function reserve(run, input, config, resume) {
   if (!run.git || run.busy) throw new Error("Wait for relay_git start to complete")
-  if (input.sessionID || input.model || (!isWriterRole(input.agent) && input.agent !== "relay-reviewer")) {
+  if (input.model || (!isWriterRole(input.agent) && input.agent !== "relay-reviewer")) {
     throw new Error("Use a fresh Relay subagent without overriding its model")
   }
-  const step = /^(S[1-9]\d*|Final):/i.exec(input.description)?.[1].toLowerCase()
+  if (input.sessionID && input.agent === "relay-reviewer") {
+    throw new Error("Use a fresh Relay subagent for reviews")
+  }
+  if (input.sessionID && !resume) {
+    throw new Error("Recorded subagent session is not authorized. Retry with a fresh Relay subagent.")
+  }
+  const step = assignmentStep(input)
   if (!step) throw new Error("Begin the description with S1:, S2:, … or Final:")
   const skipped = run.skipped instanceof Set ? run.skipped : new Set(run.skipped ?? [])
   if (skipped.has(step)) throw new Error(`${step.toUpperCase()}: skipped in the approved RFC`)
@@ -138,15 +235,20 @@ export function reserve(run, input, config) {
     if (run.review.step !== step) throw new Error(`Use ${run.review.step}: for this review`)
     run.review.inspected = false
   }
-  const files = new Set()
+  let files = new Set()
+  let reused
   if (!reviewer) {
     const role = input.agent.replace(/-strong$/, "")
     const escalation = checkWriterModel(run, input, step, config, role)
-    for (const match of input.prompt.matchAll(/^Write: (.+)$/gm)) {
-      const file = filePath(match[1].trim())
-      files.add(file)
-    }
+    files = writeFiles(input)
     if (!files.size) throw new Error("Include a Write: path line per file")
+    const failed = run.failures?.[step]
+    if (input.sessionID) {
+      if (!resume || resumeTarget(run, input, config) !== resume) {
+        throw new Error(`${step.toUpperCase()}: recorded subagent session is not authorized for this assignment. Retry with a fresh Relay subagent.`)
+      }
+      reused = resume
+    }
     for (const job of run.active) {
       if (job.review || job.step === step) throw new Error("Wait for the current step or review")
     }
@@ -160,9 +262,7 @@ export function reserve(run, input, config) {
       assigned.set(key, file)
     }
     const fixes = run.attempts.get(step)
-    const failed = run.failures?.[step]
-    if (failed?.agent === input.agent && failed.files.length === files.size &&
-        failed.files.every(file => files.has(file))) {
+    if (failed?.agent === input.agent && sameFiles(files, failed.files)) {
       // An interrupted assignment hasn't completed a repair round.
       delete run.failures[step]
     } else if (fixes !== undefined || role === "relay-fixer") {
@@ -180,7 +280,7 @@ export function reserve(run, input, config) {
     for (const file of files) run.owners.set(file, step)
     run.review = undefined
   }
-  const job = { step, agent: input.agent, files, review: reviewer ? run.review : undefined }
+  const job = { step, agent: input.agent, files, review: reviewer ? run.review : undefined, resume: reused }
   run.active.add(job)
   return job
 }

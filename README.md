@@ -167,10 +167,17 @@ revision to approve more attempts for a specific step or for final review.
 
 ## Updating Relay during an RFC
 
-If OpenCode reloads Relay during an approved Build, the same session can
-continue without another approval. Relay checks the checkout and keeps the
-step commits. Build inspects unfinished work, repeats the relevant checks
-and requests a fresh review before committing or squashing.
+If OpenCode reloads Relay during an approved Build, the parent session can
+continue without another approval. Reload interrupts the active turn of each
+child. After verifying the checkout, Build can resume an interrupted worker
+or fixer in its original child session, with its conversation and tool
+history, if Relay recorded that session and the assignment still matches.
+If the session is unavailable or the checkpoint predates this feature, Build
+uses a fresh child when the assignment needs more work.
+Continuing the same assignment does not use another repair round.
+
+Relay keeps the step commits. Build inspects unfinished work, repeats the
+relevant checks and requests a fresh review before committing or squashing.
 
 Finish runs started before 0.15.0 before upgrading. Automatic reload needs
 the same server process and a replacement plugin within 30 seconds. After

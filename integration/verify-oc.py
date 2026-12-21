@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import re
 import runpy
 import shutil
 import sys
@@ -93,8 +94,11 @@ def tool(name, args, index=0):
             'function': {'name': name, 'arguments': json.dumps(args)}}
 
 
-def child(role, step, prompt, index=0):
-    return tool('subagent', {'agent': 'relay-' + role, 'description': step + ': fixture', 'prompt': prompt}, index)
+def child(role, step, prompt, index=0, session_id=None):
+    args = {'agent': 'relay-' + role, 'description': step + ': fixture', 'prompt': prompt}
+    if session_id:
+        args['sessionID'] = session_id
+    return tool('subagent', args, index)
 
 
 def question(header, text, options, content=None):
@@ -134,16 +138,33 @@ def revision_run(tools, history, n, completed):
     return {'tool_calls': [tool('relay_git', args)]}
 
 
-def reload_run(model, tools, history, replies, completed):
+def reload_run(model, tools, history, replies, req):
     n = len(replies)
+    def markers(marker):
+        return sum(str(message.get('content', '')).count(marker)
+                   for message in req['messages'] if message['role'] == 'user')
     if n == 2:
         if 'Relay reloaded.' not in history:
             return 'Waiting for first worker'
         interrupted.set()
         assert tools == {'relay_git'} and 'Uncommitted assignments' in history
+        assert 'Authorized resumable writer sessions' in history
         return {'tool_calls': [tool('relay_git', {'action': 'start'})]}
-    if n > 2:
-        n -= 1  # Extra start after interrupting S1; it already wrote the file.
+    if n == 3:
+        if 'Authorized resumable writer sessions' not in history:
+            return 'Waiting for resumable worker guidance'
+        assert {'relay_git', 'subagent'} <= tools, tools
+        messages = req['messages']
+        index = next(i for i, message in enumerate(messages)
+                     if message['role'] == 'user' and 'Authorized resumable writer sessions' in str(message['content']))
+        guidance = str(messages[index]['content'])
+        assert '"step":"s1"' in guidance and '"agent":"relay-worker"' in guidance, guidance
+        assert '"files":["fixture.txt"]' in guidance, guidance
+        session_id = re.search(r'"sessionID":"([^"]+)"', guidance).group(1)
+        assert session_id in json.dumps(messages[:index]), 'Recorded child ID was never returned by the native tool'
+        return {'tool_calls': [child('worker', 'S1', 'Write: fixture.txt\nContinue after reload.', 0, session_id)]}
+    if n > 3:
+        n -= 2  # Extra start and same-child continuation after interrupting S1.
     if n == 26:
         assert model == 'plan-test' and 'Relay finished.' in str(replies[-1])
         assert 'relay_git' not in tools
@@ -157,9 +178,11 @@ def reload_run(model, tools, history, replies, completed):
         name, step = outputs[i], f'S{i+1}'
         if phase == 0:
             return {'tool_calls': [child('worker', step, 'Write: ' + name)]}
+        if phase == 1 and markers('WRITER_DONE') < i + 1:
+            return 'Waiting for child'
         if phase == 2:
             return {'tool_calls': [child('reviewer', step, 'Check for correct output')]}
-        if completed < 2*i + (1 if phase == 1 else 2):
+        if phase == 3 and markers('APPROVE') < i + 1:
             return 'Waiting for child'
         args = {'action': 'review', 'files': [name]} if phase == 1 else {'action': 'commit', 'message': step}
     elif n in (21, 23):
@@ -174,7 +197,7 @@ def reload_run(model, tools, history, replies, completed):
         return {'tool_calls': [child('reviewer', 'Final', 'Check for correct output')]}
     else:
         assert n == 25
-        if completed < 11:
+        if markers('APPROVE') < 6:
             return 'Waiting for child'
         args = {'action': 'finish', 'message': 'Correct all outputs'}
     return {'tool_calls': [tool('relay_git', args)]}
@@ -247,10 +270,9 @@ def respond(req):
                 return {'tool_calls': [tool('relay_git', {'action': 'finish', 'message': 'Correct both outputs'})]}
             assert n == 4 and 'Relay finished.' in str(replies[-1])
             return 'RESUMED_AND_FINISHED'
-    if mode == 'reload' and (model == 'orchestrator-test' or n == 27):
-        finished = sum(str(m['content']).count(marker) for m in req['messages'] if m['role'] == 'user'
-                       for marker in ('WRITER_DONE', 'APPROVE'))
-        return reload_run(model, tools, history, replies, finished + 1)
+    if mode == 'reload' and (model == 'orchestrator-test' or
+                             (n and 'Relay finished.' in str(replies[-1]))):
+        return reload_run(model, tools, history, replies, req)
     if mode == 'relocate' and model in ('plan-test', 'orchestrator-test') and n:
         if n == 1:
             assert f'Root: {root}' in str(replies[-1])
@@ -308,10 +330,25 @@ def respond(req):
                 assert model == 'worker-test'
         if 'call_write' in history:
             if mode == 'reload' and 'Write: fixture.txt' in history:
+                if 'Continue after reload.' in history:
+                    assert reload_worker_context, 'Reload happened before the worker tool result was captured'
+                    old_tools = [message for message in reload_worker_context if message['role'] == 'tool']
+                    assert old_tools and all(old in req['messages'] for old in old_tools), \
+                        'Resumed worker lost its earlier tool results'
+                    if not reload_state.get('second_write'):
+                        reload_state['second_write'] = True
+                        return {'tool_calls': [tool('write', {'path': 'fixture.txt', 'content': 'correct\n'})]}
+                    assert len([message for message in req['messages'] if message['role'] == 'tool']) > len(old_tools), \
+                        'Second write in the reused worker did not return a tool result'
+                    assert (root/'fixture.txt').read_text() == 'correct\n'
+                    return 'WRITER_DONE'
                 # Reload while the first worker still has a live generation.
-                assert (root/'fixture.txt').read_text() == 'correct\n'
+                assert (root/'fixture.txt').read_text() == 'partial\n'
+                reload_worker_context[:] = req['messages']
+                assert reload_upgrade_package, 'Upgrade package path was not prepared'
                 config_path.write_text(json.dumps({'plugins': [
-                    {**plugin, 'options': {**plugin['options'], 'maxParallel': 1}}
+                    {**plugin, 'package': reload_upgrade_package,
+                     'options': {**plugin['options'], 'maxParallel': 1}}
                 ]}))
                 assert interrupted.wait(15), 'Worker interruption did not resume Build'
                 return None
@@ -322,7 +359,8 @@ def respond(req):
             return 'WRITER_DONE'
         if mode == 'reload':
             file = next(name for name in outputs if 'Write: ' + name in history)
-            return {'tool_calls': [tool('write', {'path': file, 'content': 'correct\n'})]}
+            content = 'partial\n' if file == 'fixture.txt' else 'correct\n'
+            return {'tool_calls': [tool('write', {'path': file, 'content': content})]}
         file = next(name for name in ('third.txt', 'other.txt', 'fixture.txt') if 'Write: ' + name in history)
         content = 'broken' if file == 'fixture.txt' and model == 'worker-test' else 'correct'
         return {'tool_calls': [tool('write', {'path': file, 'content': content + '\n'})]}
@@ -403,6 +441,9 @@ if unknown := set(requested).difference(modes):
     raise SystemExit(f'Unknown integration mode: {", ".join(sorted(unknown))}')
 for mode in requested:
     errors, reviews, ordinary = [], [], []
+    reload_worker_context = []
+    reload_state = {}
+    reload_upgrade_package = None
     with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
         config = plugin['package'] if mode == 'default' else plugin
         models = MODELS
@@ -412,8 +453,8 @@ for mode in requested:
             models = [*MODELS, 'building/strong-test']
         root, env, run = probe['fixture'](pathlib.Path(raw), httpd, models, None if mode == 'reload' else config)
         if mode == 'reload':
-            # Replace the package directory, not just its settings. Keep the
-            # config outside the checkout, as for a global plugin upgrade.
+            # Swap to a separate package directory while the worker is active,
+            # then swap back to the original package for the final review reload.
             interrupted = threading.Event()
             config_path = pathlib.Path(env['XDG_CONFIG_HOME'])/'opencode'/'opencode.json'
             config_path.parent.mkdir(parents=True)
@@ -424,7 +465,8 @@ for mode in requested:
             shutil.copyfile(source/'package.json', upgrade/'package.json')
             (upgrade/'node_modules').symlink_to(next(d/'node_modules' for d in (source, *source.parents)
                                                      if (d/'node_modules/@opencode/plugin').exists()))
-            env['UPGRADE_PACKAGE'] = str(upgrade)
+            reload_upgrade_package = str(upgrade)
+            env['UPGRADE_PACKAGE'] = str(source)
         if mode == 'worktree':
             # The fixture already tracks opencode.json, including the plugin and model routes.
             with (root/'AGENTS.md').open('a') as rules:

@@ -120,6 +120,9 @@ async function fixture(t, options = {}) {
     async wait(input) { await options.wait?.(input) },
     async interrupt(input) {
       interrupts.push(input)
+      const error = options.interruptError?.(input)
+      if (error) throw error
+      if (options.interruptResult?.(input) === false) return { interrupted: false }
       const emitInterrupt = reason => emit("session.execution.interrupted", {
         sessionID: input.sessionID, ...(reason !== undefined ? { reason } : {}),
       })
@@ -205,13 +208,31 @@ async function fixture(t, options = {}) {
         await hooks["execute.after"]({ ...call, tool: "question", input: { questions: [{ header: "RFC blocked", question }] } })
       },
       git: (action, input) => hooks.relay_git({ action, ...input }, call),
-      async child(agent, step, file, running = false, prompt) {
-        const id = `${agent}-${step}`
-        const input = { agent, description: `${step}: task`, prompt: prompt ?? `Write: ${file}` }
+      async child(agent, step, file, running = false, prompt, settings = {}) {
+        const id = settings.id ?? settings.sessionID ?? `${agent}-${step}`
+        if (!settings.sessionID) {
+          const childInfo = state(id).info
+          const parentInfo = state(sessionID).info
+          childInfo.id = id
+          childInfo.parentID = sessionID
+          childInfo.agent = agent
+          childInfo.projectID = projectID
+          childInfo.location = { ...parentInfo.location }
+          childInfo.model = parentInfo.model
+          childInfo.revert = false
+          childInfo.time = { updated: 1 }
+        }
+        const input = { agent, description: settings.description ?? `${step}: task`,
+          prompt: prompt ?? `Write: ${file}`, ...(settings.sessionID ? { sessionID: settings.sessionID } : {}) }
         const event = { ...call, tool: "subagent", id, input }
         await hooks["execute.before"](event)
-        await hooks["execute.after"]({ ...event, result: { output: { sessionID: id } } })
-        if (!running) await hooks["experimental.idle"]({ sessionID: id, background: [] })
+        if (settings.failed) {
+          await hooks["execute.after"]({ ...event, status: "error", error: { message: "failed" } })
+          return
+        }
+        const result = settings.resultID ?? id
+        await hooks["execute.after"]({ ...event, result: { output: { sessionID: result } } })
+        if (!running) await hooks["experimental.idle"]({ sessionID: result, background: [] })
       },
       before: (tool, input = {}) => hooks["execute.before"]({ ...call, tool, input }),
       async context(agent = "build") {
@@ -275,7 +296,7 @@ async function fixture(t, options = {}) {
     if (answer !== "Implement") messages.push({ type: "assistant", content: [{ type: "text", text: "RFC approved." }] })
     emit("session.execution.succeeded", { sessionID: id })
   }
-  return { source, target, directory, load, approve, info, emit, model, created, worktree, permission, messages, storage,
+  return { source, target, directory, load, approve, info, state, emit, model, created, worktree, permission, messages, storage,
     notifications, interrupts, prompts, move: session.move, moved: moved.promise, notified: notified.promise,
     sessionID, projectID, git }
 }
@@ -646,6 +667,338 @@ for (const change of ["external commit", "branch", "assigned file", "unassigned 
     assert.equal(f.storage.size, 1)
   })
 }
+
+async function reloadedWorker(t, options = {}) {
+  const f = await fixture(t, options)
+  await f.approve(options.plan ?? "## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  const next = await f.load(f.directory)
+  await next.git("start")
+  return { f, next }
+}
+
+test("reload resumes a stopped worker in the same native child and keeps ownership", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  const saved = stored(f)
+  assert.equal(saved.raw.version, 1)
+  assert.deepEqual(saved.body.failures.s1.resume, {
+    runID: saved.body.id, edition: 1, parentID: f.sessionID, sessionID: "relay-worker-S1",
+    step: "s1", agent: "relay-worker", model: f.state("relay-worker-S1").info.model, time: { updated: 1 },
+    files: ["output"], location: JSON.stringify([f.projectID, f.directory]),
+  })
+  const next = await f.load(f.directory)
+  const live = f.notifications.at(-1)
+  assert.equal(live.description, "Relay · Resume RFC")
+  assert.equal(live.resume, true)
+  assert.match(live.text, /Authorized resumable writer sessions/)
+  assert.ok(live.text.includes('"sessionID":"relay-worker-S1"'))
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /Verify recovery/)
+  await next.git("start")
+  await next.child("relay-worker", "S1", "output", true, undefined, { sessionID: "relay-worker-S1" })
+  assert.equal(stored(f).body.failures.s1, undefined)
+  assert.deepEqual(stored(f).body.owners, [["output", "s1"]])
+  const childCall = { sessionID: "relay-worker-S1", agent: "relay-worker" }
+  await next.hooks["execute.before"]({ ...childCall, tool: "write", input: { path: "output" } })
+  assert.throws(() => next.hooks["execute.before"]({ ...childCall, tool: "write", input: { path: "other" } }), /outside/)
+  await next.hooks["experimental.idle"]({ sessionID: "relay-worker-S1", background: [] })
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+  await next.control("cancel")
+})
+
+test("reload resumes a fixer in the same child without spending another repair round", async t => {
+  const f = await fixture(t, { maxFixRounds: 1 })
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output")
+  await f.source.child("relay-fixer", "S1", "output", true)
+  await f.source.dispose()
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 1)
+  assert.equal(stored(f).body.failures.s1.resume.sessionID, "relay-fixer-S1")
+  const next = await f.load(f.directory)
+  assert.ok(f.notifications.at(-1).text.includes('"sessionID":"relay-fixer-S1"'))
+  await next.git("start")
+  await next.child("relay-fixer", "S1", "output", true, undefined, { sessionID: "relay-fixer-S1" })
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 1)
+  await next.hooks["experimental.idle"]({ sessionID: "relay-fixer-S1", background: [] })
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 1)
+  await assert.rejects(next.child("relay-fixer", "S1", "output"), /Repair limit/)
+  await until(() => f.notifications.findLast(item => item.description === "Relay paused" && /Repair limit/.test(item.text)),
+    "repair limit after resume")
+  await next.control("cancel")
+})
+
+test("reload resumes a strong worker only for its recorded role and model", async t => {
+  const roles = {
+    worker: { provider: "test", model: "standard" },
+    workerStrong: { provider: "test", model: "strong", variant: "high" },
+  }
+  const strongPlan = "## Execution plan\n\n### S1. Work\n\n**Worker model:** strong\n\n#### Context\nWrite output."
+  const f = await fixture(t, { roles })
+  await f.approve(strongPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker-strong", "S1", "output", true)
+  f.state("relay-worker-strong-S1").info.model = { providerID: "test", id: "strong", variant: "high" }
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  const next = await f.load(f.directory)
+  assert.ok(f.notifications.at(-1).text.includes('"sessionID":"relay-worker-strong-S1"'))
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-strong-S1" }), /strong|approved model|not authorized/i)
+  await next.child("relay-worker-strong", "S1", "output", true, undefined,
+    { sessionID: "relay-worker-strong-S1" })
+  await next.hooks["experimental.idle"]({ sessionID: "relay-worker-strong-S1", background: [] })
+  await next.control("cancel")
+})
+
+const resumeChecks = [
+  ["missing child", f => { f.state("relay-worker-S1").info.id = "missing-session" }],
+  ["different parent", f => { f.state("relay-worker-S1").info.parentID = "other-parent" }],
+  ["different role", f => { f.state("relay-worker-S1").info.agent = "relay-fixer" }],
+  ["changed model", f => { f.state("relay-worker-S1").info.model = { providerID: "test", id: "different" } }],
+  ["moved checkout", f => {
+    f.state("relay-worker-S1").info.location = { ...f.state("relay-worker-S1").info.location, directory: f.target }
+  }],
+  ["changed workspace", f => {
+    f.state("relay-worker-S1").info.location = { ...f.state("relay-worker-S1").info.location, workspaceID: "other" }
+  }],
+  ["busy child", f => { f.state("relay-worker-S1").info.time = { updated: 1, busy: 2, idle: 1 } }],
+  ["changed idle child", f => { f.state("relay-worker-S1").info.time = { updated: 2 } }],
+  ["reverted child", f => { f.state("relay-worker-S1").info.revert = true }],
+  ["different ID", (f, next) => next.child("relay-worker", "S1", "output", false, undefined, { sessionID: "other-session" })],
+  ["different agent", (f, next) => next.child("relay-fixer", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" })],
+  ["different step", (f, next) => next.child("relay-worker", "S2", "output", false, undefined,
+    { sessionID: "relay-worker-S1" })],
+  ["different paths", (f, next) => next.child("relay-worker", "S1", "other", false, undefined,
+    { sessionID: "relay-worker-S1" })],
+  ["extra paths", (f, next) => next.child("relay-worker", "S1", "output", false,
+    "Write: output\nWrite: other", { sessionID: "relay-worker-S1" })],
+]
+
+for (const [name, change] of resumeChecks) {
+  test(`a recorded child is rejected for ${name} and falls back to a fresh writer`, async t => {
+    const { f, next } = await reloadedWorker(t)
+    const result = change(f, next)
+    if (result) await assert.rejects(result, /not authorized|cannot be resumed|fresh|recorded/i)
+    else await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+      { sessionID: "relay-worker-S1" }), /not authorized|cannot be resumed|fresh|recorded/i)
+    await next.child("relay-worker", "S1", "output")
+    assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+    assert.deepEqual(stored(f).body.owners, [["output", "s1"]])
+    await next.control("cancel")
+  })
+}
+
+test("a child that finished before reload receives no continuation or free repair", async t => {
+  const { f, next } = await reloadedWorker(t, { maxFixRounds: 0, interruptResult: () => false })
+  assert.equal(stored(f).body.failures.s1, undefined)
+  assert.doesNotMatch(f.notifications.at(-1).text, /Authorized resumable writer sessions/)
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+  await assert.rejects(next.child("relay-worker", "S1", "output"), /Repair limit/)
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+  assert.deepEqual(stored(f).body.owners, [["output", "s1"]])
+  await next.control("cancel")
+})
+
+test("explicit /rfc resume from an expired reload checkpoint reuses the recorded child", async t => {
+  const f = await fixture(t)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  assert.equal(stored(f).body.failures.s1.resume.sessionID, "relay-worker-S1")
+  t.mock.timers.tick(30_001)
+  await setImmediate()
+  await setImmediate()
+  const next = await f.load(f.directory)
+  const live = await next.control("resume")
+  assert.equal(live.description, "Relay · Resume RFC")
+  assert.equal(live.resume, true)
+  assert.match(live.text, /Authorized resumable writer sessions/)
+  assert.ok(live.text.includes('"sessionID":"relay-worker-S1"'))
+  await next.git("start")
+  await next.child("relay-worker", "S1", "output", true, undefined, { sessionID: "relay-worker-S1" })
+  assert.equal(stored(f).body.failures.s1, undefined)
+  assert.deepEqual(stored(f).body.owners, [["output", "s1"]])
+  await next.hooks["experimental.idle"]({ sessionID: "relay-worker-S1", background: [] })
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+  await next.control("cancel")
+})
+
+test("a duplicate or mismatched resumed launch cannot gain authority", async t => {
+  const { f, next } = await reloadedWorker(t)
+  const input = { agent: "relay-worker", description: "S1: task", prompt: "Write: output", sessionID: "relay-worker-S1" }
+  const event = id => ({ sessionID: f.sessionID, messageID: "duplicate", id, agent: "build",
+    signal: new AbortController().signal, tool: "subagent", input })
+  const first = next.hooks["execute.before"](event("dup-1"))
+  const second = next.hooks["execute.before"](event("dup-2"))
+  const rejected = assert.rejects(second, /not authorized|Wait for the current step/)
+  await first
+  await rejected
+  await next.hooks["execute.after"]({ ...event("dup-1"), result: { output: { sessionID: "relay-worker-S1" } } })
+  const childCall = { sessionID: "relay-worker-S1", agent: "relay-worker" }
+  await next.hooks["execute.before"]({ ...childCall, tool: "write", input: { path: "output" } })
+  assert.throws(() => next.hooks["execute.before"]({ ...childCall, tool: "write", input: { path: "other" } }), /outside/)
+  await next.hooks["experimental.idle"]({ sessionID: "relay-worker-S1", background: [] })
+  await next.control("cancel")
+})
+
+for (const [name, settings, interrupt] of [
+  ["failed launch", { failed: true }, undefined],
+  ["wrong returned session", { resultID: "wrong-child" }, "wrong-child"],
+]) {
+  test(`a ${name} for a recorded child cannot gain authority`, async t => {
+    const { f, next } = await reloadedWorker(t)
+    await next.child("relay-worker", "S1", "output", true, undefined,
+      { sessionID: "relay-worker-S1", ...settings })
+    await until(() => stored(f).body.failures.s1, "failed assignment saved")
+    if (interrupt) {
+      assert.ok(f.interrupts.some(item => item.sessionID === interrupt))
+      assert.throws(() => next.hooks["execute.before"]({
+        sessionID: interrupt, agent: "relay-worker", tool: "write", input: { path: "output" },
+      }), /No active Relay assignment/)
+    }
+    assert.equal(stored(f).body.failures.s1.resume, undefined)
+    await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+      { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+    await next.child("relay-worker", "S1", "output")
+    assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+    await next.control("cancel")
+  })
+}
+
+test("a wrong returned session releases its reservation when interrupt fails", async t => {
+  const f = await fixture(t, { interruptError: input =>
+    input.sessionID === "wrong-child" ? new Error("Cannot stop wrong child") : undefined })
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  const next = await f.load(f.directory)
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker", "S1", "output", true, undefined,
+    { sessionID: "relay-worker-S1", resultID: "wrong-child" }), /Cannot stop wrong child/)
+  await until(() => stored(f).body.failures.s1, "failed assignment saved")
+  assert.equal(stored(f).body.failures.s1.resume, undefined)
+  await next.child("relay-worker", "S1", "output")
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+  await next.control("cancel")
+})
+
+test("reviewers stay fresh across reload and a fresh verdict is still required", async t => {
+  const f = await fixture(t)
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output")
+  writeFileSync(join(f.directory, "output"), "done\n")
+  await f.source.git("review", { files: ["output"] })
+  await f.source.child("relay-reviewer", "S1", undefined, true)
+  await f.source.dispose()
+  assert.deepEqual(stored(f).body.failures, {})
+  const next = await f.load(f.directory)
+  assert.doesNotMatch(f.notifications.at(-1).text, /Authorized resumable writer sessions/)
+  await next.git("start")
+  await assert.rejects(next.child("relay-reviewer", "S1", undefined, false, undefined,
+    { sessionID: "relay-reviewer-S1" }), /fresh Relay subagent/)
+  await assert.rejects(next.git("commit", { message: "S1" }), /independent review/)
+  await next.git("review", { files: ["output"] })
+  await next.child("relay-reviewer", "S1")
+  await next.git("commit", { message: "S1" })
+  await next.control("cancel")
+})
+
+test("old checkpoints and ordinary failed children do not authorize a recorded session", async t => {
+  const f = await fixture(t)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await f.approve("## Plan\nWrite output")
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  await f.source.dispose()
+  const body = stored(f).body
+  assert.ok(body.failures.s1.resume)
+  delete body.failures.s1.resume
+  rewriteStored(f, body, 1)
+  t.mock.timers.tick(30_001)
+  await setImmediate()
+  await setImmediate()
+  const next = await f.load(f.directory)
+  const live = await next.control("resume")
+  assert.equal(live.description, "Relay · Resume RFC")
+  assert.doesNotMatch(live.text, /Authorized resumable writer sessions/)
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+  await next.child("relay-worker", "S1", "output")
+  await next.control("cancel")
+
+  const g = await fixture(t)
+  await g.approve("## Plan\nWrite output")
+  await g.notified
+  await g.source.git("start")
+  await g.source.child("relay-worker", "S1", "output", true)
+  g.emit("session.execution.failed", { sessionID: "relay-worker-S1" })
+  await until(() => stored(g).body.failures.s1, "ordinary failed assignment")
+  assert.equal(stored(g).body.failures.s1.resume, undefined)
+  await g.source.dispose()
+  const failedNext = await g.load(g.directory)
+  assert.doesNotMatch(g.notifications.at(-1).text, /Authorized resumable writer sessions/)
+  await failedNext.git("start")
+  await assert.rejects(failedNext.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+  await failedNext.child("relay-worker", "S1", "output")
+  await failedNext.control("cancel")
+})
+
+test("a plan revision cannot authorize a recorded child from the previous edition", async t => {
+  const f = await fixture(t)
+  const oldPlan = revisionPlan([revisionStep(1, { scope: ["output"] })])
+  await f.approve(oldPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output", true)
+  writeFileSync(join(f.directory, "output"), "partial\n")
+  await f.source.dispose()
+  const next = await f.load(f.directory)
+  assert.match(f.notifications.at(-1).text, /Authorized resumable writer sessions/)
+  await next.git("start")
+  await next.control("revise Add second output")
+  const revised = revisionPlan([revisionStep(1, { scope: ["output"] }), revisionStep(2, { scope: ["second"] })])
+  await next.answerPlan(revisionProposal(revised, "- Added S2."), { messageID: "resume-edition" })
+  const notice = await until(() => f.notifications.findLast(item => item.description === "Relay · Revised RFC"),
+    "revised edition")
+  assert.doesNotMatch(notice.text, /Authorized resumable writer sessions/)
+  assert.equal(stored(f).body.edition, 2)
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker", "S1", "output", false, undefined,
+    { sessionID: "relay-worker-S1" }), /not authorized|fresh/i)
+  await next.child("relay-worker", "S1", "output")
+  assert.equal(Object.fromEntries(stored(f).body.attempts).s1, 0)
+  await next.control("cancel")
+})
 
 test("move once, await target readiness, use only its checkout and restore the model on stop", async t => {
   const f = await fixture(t)

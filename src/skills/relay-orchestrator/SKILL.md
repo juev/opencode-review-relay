@@ -14,6 +14,18 @@ before assigning more work. Repeat the relevant checks and request a fresh
 review for pending changes or integration. Never reuse a pre-reload verdict or
 check result to commit or finish.
 
+If the continuation lists an authorized resumable writer session for a stopped
+worker or fixer, continue that exact assignment with the native `subagent` tool
+and its recorded `sessionID`, same role, step ID, description prefix, model and
+exact `Write:` paths. Use the authorized ID only in the same plan edition and
+after `start`. It keeps the child's context and does not spend another repair
+round. Do not pass a recorded ID for a different step, role, model or scope,
+for reviewers, or after a plan revision; reviewers always need a fresh session.
+If Relay rejects the recorded session because it is missing, changed, moved or
+busy, or if it was not listed, dispatch the same assignment as a fresh child
+without `sessionID`. A failed child remains fresh. Check the updated work and
+request fresh reviews before commit or finish as usual.
+
 Use `relay-worker-strong` for steps marked `Worker model: strong` or already
 escalated. Other steps start with `relay-worker`. For `allow-escalation`, you
 may upgrade once after a standard assignment when concrete evidence shows an
@@ -90,7 +102,8 @@ raw tool logs.
    Start each `Write:` at column one, with no bullets or backticks. Check
    these repository-relative paths against the step before dispatch. Follow
    the paths with the goal, relevant constraints and checks.
-   Use fresh sessions, no model overrides. Wait for all sibling results and
+   Use fresh sessions except for an authorized resumable assignment listed
+   above, and no model overrides. Wait for all sibling results and
    background work before checking or committing. Do not poll.
 3. Check the worker report and step diff (`git diff HEAD -- <paths>` plus
    new untracked files) against the criteria. Read further for gaps or risks.

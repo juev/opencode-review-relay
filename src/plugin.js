@@ -1,8 +1,8 @@
 import { parseConfig } from "./config.js"
 import { beginGit } from "./git.js"
-import { checkoutSlot, claim, continuation, decode, digest, forget, hydrate, lockCheckout, park, restore, sameModel, save } from "./reload.js"
+import { checkoutSlot, claim, continuation, decode, digest, forget, hydrate, lockCheckout, park, restore, save } from "./reload.js"
 import { validateRevision } from "./revision.js"
-import { guardWrite, isWriterRole, registerRoles, reserve, skills, strongProfile, workerRouting } from "./roles.js"
+import { guardWrite, isWriterRole, registerRoles, reserve, resumeTarget, sameModel, sameTime, skills, strongProfile, timeSnapshot, workerRouting } from "./roles.js"
 import { createWorktree, verifyWorktree, worktreeIntent } from "./worktree.js"
 
 export const PLUGIN_ID = "review-relay"
@@ -83,6 +83,23 @@ const gitInput = {
 
 const busy = info => info.time.busy > (info.time.idle ?? 0)
 const drain = () => new Promise(resolve => setImmediate(resolve))
+const modelRef = model => {
+  if (typeof model?.id !== "string" || typeof model?.providerID !== "string") return
+  const ref = { providerID: model.providerID, id: model.id }
+  if (typeof model.variant === "string") ref.variant = model.variant
+  return ref
+}
+function resumeChildProblem(info, meta) {
+  if (!info || info.id !== meta.sessionID) return "missing"
+  if (info.parentID !== meta.parentID) return "parent"
+  if (info.agent !== meta.agent) return "role"
+  if (info.revert || info.time?.archived) return "changed"
+  if (!info.model || !sameModel(info.model, meta.model)) return "model"
+  if (!info.time || busy(info)) return "busy"
+  if (!sameTime(info.time, meta.time)) return "changed"
+  if (!info.location || destination(info.projectID, info.location.directory) !== meta.location) return "checkout"
+  if (info.location.workspaceID !== meta.workspaceID) return "workspace"
+}
 
 function parseCommand(text) {
   const raw = (text ?? "").trim()
@@ -794,6 +811,23 @@ ${run.plan}`
       }
     }
 
+    async function reloadResumeMetadata(run, job, childID) {
+      try {
+        const info = await ctx.session.get({ sessionID: childID })
+        const model = modelRef(info?.model)
+        const time = timeSnapshot(info?.time)
+        if (!run.id || !time || !model) return
+        const meta = {
+          runID: run.id, edition: run.edition ?? 1, parentID: run.sessionID, sessionID: childID,
+          step: job.step, agent: job.agent, model, time, files: [...job.files],
+          location: here, workspaceID: ctx.location.workspaceID,
+        }
+        if (!resumeChildProblem(info, meta)) return meta
+      } catch {
+        return
+      }
+    }
+
     async function suspend(run) {
       try {
         // A commit or finish already in flight must settle under its original
@@ -808,12 +842,20 @@ ${run.plan}`
           throw new Error("Relay cannot verify that background work stopped during reload")
         }
         const active = [...children].filter(([, job]) => job.run === run)
-        await Promise.all(active.map(async ([sessionID]) => {
-          await ctx.session.interrupt({ sessionID, resume: false })
+        const stopped = await Promise.all(active.map(async ([sessionID, job]) => {
+          const interrupted = await ctx.session.interrupt({ sessionID, resume: false })
           await ctx.session.wait({ sessionID })
           settle(sessionID, false)
+          // A child that finished before interrupt is not a free retry.
+          if (interrupted?.interrupted !== true || job.review) return
+          return { job, resume: await reloadResumeMetadata(run, job, sessionID) }
         }))
         const updated = await checkRecovery(run)
+        for (const result of stopped) {
+          if (!result) continue
+          const { job, resume } = result
+          run.failures[job.step] = { agent: job.agent, files: [...job.files], ...(resume ? { resume } : {}) }
+        }
         await park(ctx, location, run, activeRoots, updated)
         sessions.delete(run.sessionID)
         run.controller.abort(new Error("Relay reloaded"))
@@ -1046,6 +1088,23 @@ Explicit fixer profile: ${config.profiles["fixer-strong"] ? "no" : "yes"}.` })
       }
     }))
 
+    function dispatchAssignment(run, event, policy, resume) {
+      let assignment
+      try {
+        assignment = reserve(run, event.input, policy, resume)
+      } catch (error) {
+        if (error.code === "REPAIR_LIMIT") return fail(run, error.message).then(() => { throw error })
+        throw error
+      }
+      assignment.run = run
+      pending.set(callKey(event), assignment)
+      return save(ctx, run).then(() => run.signal.throwIfAborted()).catch(async error => {
+        pending.delete(callKey(event))
+        await fail(run, error.message)
+        throw error
+      })
+    }
+
     registrations.push(await ctx.tool.hook("execute.before", event => {
       if (stopped.has(event.sessionID) || lateTargets.get(event.sessionID)?.has(here)) {
         throw new Error("Relay stopped. Report the failure without further tools.")
@@ -1060,20 +1119,25 @@ Explicit fixer profile: ${config.profiles["fixer-strong"] ? "no" : "yes"}.` })
       if (run?.phase === "plan" && event.agent !== "plan") throw new Error("RFC planning in progress")
       if (event.tool === "subagent") {
         if (run?.phase === "build") {
-          let assignment
-          try {
-            assignment = reserve(run, event.input, { profiles: config.profiles, ...run.limits })
-          } catch (error) {
-            if (error.code === "REPAIR_LIMIT") return fail(run, error.message).then(() => { throw error })
-            throw error
+          const policy = { profiles: config.profiles, ...run.limits }
+          if (event.input.sessionID) {
+            const meta = resumeTarget(run, event.input, policy)
+            if (meta.location !== here || meta.workspaceID !== ctx.location.workspaceID) {
+              throw new Error("Recorded subagent session is not authorized for this checkout. Retry with a fresh Relay subagent.")
+            }
+            const generation = run.buildGeneration ?? 0
+            return (async () => {
+              let info
+              try { info = await ctx.session.get({ sessionID: meta.sessionID }) } catch {}
+              if (!buildAuthorized(run, generation)) throw new Error("RFC changed. Check /rfc status.")
+              const problem = resumeChildProblem(info, meta)
+              if (problem) {
+                throw new Error(`Recorded subagent session cannot be resumed (${problem}). Retry with a fresh Relay subagent.`)
+              }
+              return dispatchAssignment(run, event, policy, meta)
+            })()
           }
-          assignment.run = run
-          pending.set(callKey(event), assignment)
-          return save(ctx, run).then(() => run.signal.throwIfAborted()).catch(async error => {
-            pending.delete(callKey(event))
-            await fail(run, error.message)
-            throw error
-          })
+          return dispatchAssignment(run, event, policy)
         } else if (isWriterRole(event.input.agent) || event.input.agent === "relay-reviewer") {
           throw new Error("Relay roles require an approved /rfc")
         }
@@ -1126,10 +1190,21 @@ Explicit fixer profile: ${config.profiles["fixer-strong"] ? "no" : "yes"}.` })
         if (id) await ctx.session.interrupt({ sessionID: id, resume: false })
         return
       }
+      const expected = job.resume?.sessionID
+      if (expected && id !== expected) {
+        run.active.delete(job)
+        try {
+          if (id) await ctx.session.interrupt({ sessionID: id, resume: false })
+        } finally {
+          failedAssignment(run, job)
+        }
+        return
+      }
       if (!id) {
         run.active.delete(job)
-        if (event.status === "failed") failedAssignment(run, job)
+        if (event.status === "error") failedAssignment(run, job)
       } else {
+        delete job.resume
         children.set(id, job)
       }
     }))

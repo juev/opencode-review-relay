@@ -109,6 +109,8 @@ or the provider's longer retry delay. After three retries without progress,
 Relay pauses. Successful child completion or a step commit resets this count.
 A failed child gets a fresh session. Retrying the same failed writer assignment
 does not spend a repair round. Explicit resume resets technical retries only.
+Writers stopped by a plugin reload can retain their child session under the
+conditions below.
 
 Before a step commit, Relay journals the parent, step, paths, patch digest and
 unique reflog marker. Before squash it records the expected replacement SHA.
@@ -159,8 +161,9 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    An unconfirmed launch or outstanding background shell prevents recovery.
 2. Relay writes a checkpoint to OpenCode plugin storage. It includes the
    approved Markdown, session and worktree, model selection, limits, repair
-   counts, path owners, pending review ID and worker model routing. After
-   `start` it also records the Git root, common directory, branch, original
+   counts, path owners, pending review ID and worker model routing. It
+   records eligible stopped worker and fixer sessions with their assignments.
+   After `start` it also records the Git root, common directory, branch, original
    base, step IDs and SHAs, protected paths and file metadata for pending
    assignments.
 3. One replacement at the same location can claim the checkpoint within
@@ -175,10 +178,18 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    usual first-start checks apply. On a mismatch Relay pauses without
    changing Git.
 5. Build continues from the first unfinished step. It checks partial work
-   before assigning more changes. It repeats checks and review for pending
-   changes or integration. Pre-reload verdicts and check results cannot
-   authorize `commit` or `finish`. A completed step keeps its commit until the
-   final squash.
+   before assigning more changes. A stopped worker or fixer can continue in
+   its original child session. Relay checks that the session is idle and
+   unchanged, belongs to the original parent in the same execution checkout,
+   and matches the recorded plan edition, role, model, step and exact Write
+   scope. If the assignment needs more work and the session cannot be reused,
+   Build dispatches a fresh child. This also applies when an older checkpoint
+   has no recorded child session.
+   Continuing the same assignment does not use another repair round.
+6. Build repeats checks and launches a fresh reviewer for pending changes
+   or integration. Pre-reload verdicts and check results cannot authorize
+   `commit` or `finish`. A completed step keeps its commit until the final
+   squash.
 
 ## Worker model selection
 

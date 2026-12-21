@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { resumableSessions, sameModel } from "./roles.js"
 
 // Storage survives a server restart. Authority to resume does not. Only the
 // next instance at this location can consume a live, single-use transfer.
@@ -120,10 +121,6 @@ export async function forget(ctx, run) {
   await run.writing
 }
 
-export function sameModel(actual, expected) {
-  return actual?.id === expected.id && actual.providerID === expected.providerID && actual.variant === expected.variant
-}
-
 async function expire(ctx, ticket, activeRoots) {
   const { key, root, sessionID, previousModel, selected, updated } = ticket
   if (!transfers.delete(key)) return
@@ -183,6 +180,9 @@ export function continuation(run, notice) {
   const extras = run.extras ?? {}
   const hasExtras = Object.keys(extras).length > 0
   const skipped = [...(run.skipped ?? [])]
+  const resumableEntries = resumableSessions(run)
+  const failures = Object.fromEntries(Object.entries(run.failures ?? {})
+    .map(([step, { agent, files }]) => [step, { agent, files }]))
   const escalations = Object.fromEntries(Object.entries(run.escalations ?? {})
     .filter(([step]) => run.routing?.modes?.[step] === "allow-escalation"))
   return `${notice?.opener ?? "Relay reloaded. Continue the same approved RFC. Call relay_git start to verify the checkout first."}
@@ -191,8 +191,8 @@ Recorded steps (do not repeat): ${JSON.stringify(commits)}
 ${skipped.length ? `Skipped steps (do not dispatch): ${JSON.stringify(skipped)}\n` : ""}Uncommitted assignments (path, step): ${JSON.stringify([...run.owners])}
 Review to repeat: ${run.retry ?? "none"}. Disregard pre-reload review results for uncommitted work and integration.
 Repair rounds used: ${JSON.stringify([...run.attempts])}.${hasExtras ? ` Approved extra repairs: ${JSON.stringify(extras)}.` : ""} Original request: ${JSON.stringify(run.request)}
-Failed assignments to inspect before retrying: ${JSON.stringify(run.failures)}
-${Object.keys(escalations).length ? `Escalations in effect: ${JSON.stringify(escalations)}\n` : ""}Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
+Failed assignments to inspect before retrying: ${JSON.stringify(failures)}
+${resumableEntries.length ? `Authorized resumable writer sessions (same plan edition, exact step/role/model/Write paths only): ${JSON.stringify(resumableEntries)}\n` : ""}${Object.keys(escalations).length ? `Escalations in effect: ${JSON.stringify(escalations)}\n` : ""}Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
 ${notice?.body ? `\n${notice.body}\n` : ""}
 ${run.plan}`
 }
