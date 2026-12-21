@@ -36,9 +36,18 @@ for empty fields. One step is enough for a small change.
 4. `Integration verification` covers the combined result. `Delivery` records
    project rules and user limits, including local-only requests.
 
-Group each reviewable change with its tests. Order prerequisites first, then
-break ties between ready steps by primary path. Shared writes, generated
-outputs and reads that depend on pending changes require explicit ordering.
+For a large change, Plan records how representative scenarios behave on the
+unchanged checkout or upstream version. If collecting that evidence requires
+implementation, Plan proposes a bounded first step that produces a fixture or
+report. Fixes whose scope depends on the result wait for a revision with that
+evidence.
+
+Each step has an outcome reviewers can verify on its own. Separate packaging
+from runtime behavior when each can pass its own checks. Turn broad goals
+into scenarios with expected results and group each change with its tests.
+Order prerequisites first, then break ties between ready steps by primary path.
+Shared writes, generated outputs and reads that depend on pending changes
+require explicit ordering.
 Before each approval request Plan checks the layout, consecutive IDs, valid
 references, dependencies on earlier steps, path conflicts and coverage of each
 criterion by a step or integration check. These are instructions to Plan.

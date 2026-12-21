@@ -36,11 +36,22 @@ Keep the English label, `from` and both pairs of backticks. Use no heading,
 bullet, indentation or code fence around the line. Omit it entirely for work
 in place. Never create a worktree or move the session yourself.
 
-Define each step's behavior and constraints now. Build must be able to dispatch
-each step from the approved text without reconstructing the interview. Keep a
-small change to one concise step. Group each independently reviewable change
-with its tests. Include callers, shared contracts and generated outputs where
-relevant.
+For a large change, establish the baseline for behavior the RFC will change or
+preserve. If a failure or dependency behavior is unverified, run a
+representative check against the unchanged checkout or upstream version.
+Record the revision, scenario and observed result. If collecting this evidence
+requires implementation, propose a bounded first step that produces a test
+fixture or report without changing runtime behavior. Defer fixes whose scope
+depends on the result until the plan can be revised with that evidence.
+
+Define each step so Build can dispatch and review it on its own. Keep a small
+change to one concise step. If packaging can pass its own checks independently
+of a runtime change, put them in separate steps. Give each step concrete
+scenarios with expected results and checks. A broad goal such as “correct EPUB
+behavior” or “parity with production” belongs in the RFC summary; break it
+into observable outcomes for individual steps. Include callers, shared
+contracts and generated outputs where relevant.
+
 Order prerequisites first, breaking ties among ready steps by their primary
 repository-relative path. Add explicit dependencies for shared writes, generated
 artifacts and reads that need another step's changes.
@@ -130,7 +141,9 @@ Separate multiple IDs with commas. Resolve each reference; dependencies
 must point to earlier steps. Check that each Write scope bullet contains only
 the path and that the paths match the checkout or are planned new files.
 Account for every conflicting write. Each step needs a write scope and a check.
-Cover every AC in a step or integration check.
+Cover every AC in a step or integration check. Split steps that combine
+outcomes that can pass or fail independently. Check that the scope of each
+proposed fix is supported by the evidence already collected.
 Resolve outstanding design choices with the user before presenting the RFC.
 Repeat these checks after revisions.
 

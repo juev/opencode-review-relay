@@ -73,6 +73,8 @@ Ordinary Plan and Build conversations do not start Relay.
 
 The [RFC layout](docs/specs/relay-workflow.md#proposal-layout) is part of the
 planning skill. Plan defines behavior, scope, risks and acceptance criteria.
+For a large change, Plan checks existing behavior before proposing fixes that
+depend on it. It separates changes that can be reviewed and verified independently.
 Workers investigate implementation details.
 You approve each visible edition of the plan. Build can run steps sequentially
 if it discovers a conflict. During integration, Build can assign a fresh
