@@ -34,6 +34,16 @@ Order prerequisites first, breaking ties among ready steps by their primary
 repository-relative path. Add explicit dependencies for shared writes, generated
 artifacts and reads that need another step's changes.
 
+When Relay supplies a configured strong worker, set **Worker model:** to
+`strong` for a step that warrants that model from the start. Use
+`allow-escalation` when the default is a reasonable first choice but an
+observed implementation or verification blocker could justify an upgrade.
+Consider saved-state compatibility, public contracts, operation order and
+missing verification. Explain the specific risk in Context. Name the strong
+model in Summary when the proposal uses it. Omit the field for standard steps
+and when no strong worker is configured. The field goes on its own line after
+Acceptance, with no backticks around the value.
+
 Use this exact Markdown layout after any worktree header. Keep the English
 headings and field labels in order. Write the content in the user's language.
 Replace placeholders, use `none` for empty values and repeat the S1 block for
@@ -71,6 +81,7 @@ each step. Do not wrap the proposal in a code fence, write a file or emit JSON.
 **Decisions:** D1
 **Invariants:** I1
 **Acceptance:** AC1
+**Worker model:** strong
 
 #### Context
 <verified files, symbols, callers and contracts>

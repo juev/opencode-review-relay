@@ -17,6 +17,7 @@ roles['worker']['variant'] = 'medium'
 roles['fixer']['variant'] = 'low'
 roles['reviewer']['variant'] = 'high'
 plugin = {'package': os.getenv('RELAY_PACKAGE', str(ROOT.parent)), 'options': {'roles': roles}}
+strong = {'provider': 'building', 'model': 'strong-test', 'variant': 'high'}
 BRANCH = 'macos/chat-corrections'
 outputs = ['fixture.txt', 'other.txt', 'third.txt', 'fourth.txt', 'fifth.txt']
 
@@ -44,13 +45,16 @@ One output is wrong and the rest are missing.
 ## Execution plan"""
     for i, path in enumerate(paths, 1):
         action = 'Replace' if i == 1 else 'Create'
+        model_field = ''
+        if mode == 'strong':
+            model_field = '\n**Worker model:** ' + ('allow-escalation' if i == 1 else 'strong')
         plan += f"""
 ### S{i}. {action} {path}
 
 **Depends on:** none
 **Decisions:** D1
 **Invariants:** I1
-**Acceptance:** AC{i}
+**Acceptance:** AC{i}{model_field}
 
 #### Context
 {action} the output at {path}.
@@ -147,7 +151,7 @@ def respond(req):
     if not tools and not replies:
         return "Title"
     if model != 'plan-test':
-        expected = next(role['variant'] for role in roles.values() if role['model'] == model)
+        expected = next(role['variant'] for role in [*roles.values(), strong] if role['model'] == model)
         assert req.get('reasoning_effort') == expected, (model, req.get('reasoning_effort'), expected)
     if 'Ordinary Build' in str(req['messages'][-1]) or 'Ordinary planning' in history:
         assert 'You are the orchestrator.' not in system and 'relay_git' not in tools
@@ -232,13 +236,22 @@ def respond(req):
             assert 'Только локально.' in history
         if mode == 'worktree':
             assert 'Use a linked worktree' in history
+        if mode == 'strong':
+            assert 'Strong worker configured: building/strong-test#high' in system
         return {'content': fixture_plan(),
                 'tool_calls': [tool('question', {'questions': [{
                     'header': 'RFC approval', 'question': 'Implement this RFC?',
                     'options': [{'label': label, 'description': label} for label in ('Implement', 'Discuss', 'Cancel')]
                 }]})]}
-    if model in ('worker-test', 'fix-test'):
+    if model in ('worker-test', 'fix-test', 'strong-test'):
         assert 'subagent' not in tools and 'relay_git' in tools, tools
+        if mode == 'strong':
+            if 'Write: other.txt' in history:
+                assert model == 'strong-test' and 'Address every assigned blocker' not in system
+            elif 'Escalation:' in history:
+                assert model == 'strong-test' and 'Address every assigned blocker' in system
+            else:
+                assert model == 'worker-test'
         if 'call_write' in history:
             if mode == 'reload' and 'Write: fixture.txt' in history:
                 # Reload while the first worker still has a live generation.
@@ -285,13 +298,17 @@ def respond(req):
         assert run('git', '-C', execution_root(), 'rev-parse', 'HEAD').stdout == base
     if n == 1:
         assert f'Root: {execution_root()}' in str(replies[-1]), replies[-1]
-        return {'tool_calls': [child('worker', 'S1', 'Write: fixture.txt'), child('worker', 'S2', 'Write: other.txt', 1)]}
+        second = 'worker-strong' if mode == 'strong' else 'worker'
+        return {'tool_calls': [child('worker', 'S1', 'Write: fixture.txt'), child(second, 'S2', 'Write: other.txt', 1)]}
     if n == 2 or (n == 3 and history.count('WRITER_DONE') < 2):
         return 'Waiting for writers'
     if completed < {5: 3, 6: 4, 8: 5, 11: 6, 14: 7}.get(n, 0):
         return 'Waiting for child'
     if n == 5:
         assert 'REQUEST CHANGES S2 fixture.txt' in history
+        if mode == 'strong':
+            return {'tool_calls': [child('fixer-strong', 'S1',
+                                         'Write: fixture.txt\nEscalation: First review found invalid output.\nCorrect bad output.')]}
         return {'tool_calls': [child('fixer', 'S1', 'Write: fixture.txt\nCorrect bad output.')]}
     if n in (4, 7, 10, 13):
         return {'tool_calls': [child('reviewer', {4: 'S1', 7: 'S1', 10: 'S2', 13: 'Final'}[n], 'Check for correct output')]}
@@ -317,11 +334,16 @@ def guarded(req):
         return 'Fixture failed'
 
 
-for mode in ('relocate', 'resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
+for mode in ('strong', 'relocate', 'resumable', 'reload', 'in-place', 'worktree', 'local-only', 'default'):
     errors, reviews, ordinary = [], [], []
     with tempfile.TemporaryDirectory() as raw, probe['server'](guarded) as httpd:
         config = plugin['package'] if mode == 'default' else plugin
-        root, env, run = probe['fixture'](pathlib.Path(raw), httpd, MODELS, None if mode == 'reload' else config)
+        models = MODELS
+        if mode == 'strong':
+            selected = {name: profile for name, profile in roles.items() if name != 'fixer'}
+            config = {**plugin, 'options': {'roles': {**selected, 'workerStrong': strong}}}
+            models = [*MODELS, 'building/strong-test']
+        root, env, run = probe['fixture'](pathlib.Path(raw), httpd, models, None if mode == 'reload' else config)
         if mode == 'reload':
             # Replace the package directory, not just its settings. Keep the
             # config outside the checkout, as for a global plugin upgrade.

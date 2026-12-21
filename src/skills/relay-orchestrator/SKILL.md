@@ -14,6 +14,20 @@ before assigning more work. Repeat the relevant checks and request a fresh
 review for pending changes or integration. Never reuse a pre-reload verdict or
 check result to commit or finish.
 
+Use `relay-worker-strong` for steps marked `Worker model: strong` or already
+escalated. Other steps start with `relay-worker`. For `allow-escalation`, you
+may upgrade once after a standard assignment when concrete evidence shows an
+implementation or verification blocker, such as a persistent blocker after a
+fix. Report why and put one `Escalation: <reason>` line after the Write lines
+in the first strong assignment. Include partial work and check results. Omit
+the reason line from later assignments; the upgrade persists after resume.
+Provider errors, timeouts and denied tools do not justify an upgrade.
+Use `relay-fixer-strong` for a strong or escalated step only when there is no
+explicit fixer profile. Otherwise use `relay-fixer`. During repairs, upgrade
+by switching the next fixer when it inherits the model; do not relaunch the
+worker to route around an explicit fixer. Use the usual fixer for `Final:`.
+Model choice does not change write scope, repair limits or reviewer selection.
+
 Compare `relay_git` action `status` with the approved checkout before dispatch.
 Use `fetch` with a configured `remote` (default `origin`) when needed. If the
 approved checkout is missing, use `worktree` for a separate directory or
@@ -38,7 +52,8 @@ design or approved behavior. Never redesign or ask for approval in Build.
 If a child needs another file, check the approved Write scope for that step.
 For `Final:`, use the union of all approved step Write scopes. If the repair
 fits that scope and a round remains, dispatch a fresh `relay-fixer` without
-pausing or asking the user. Keep the same ID and include the additional
+pausing or asking the user. Apply the model choice above for step repairs.
+Keep the same ID and include the additional
 `Write:` lines alongside the previous ones. For example, if lint finds a
 test file approved in S1 during integration, add it to the next `Final:`
 assignment. Preserve pending edits and rerun the failed checks.
@@ -62,7 +77,7 @@ raw tool logs.
    readers of pending changes and uncertain cases.
 2. Use the native `subagent` tool. Begin every description with the step ID
    and a colon, e.g. `S1: Fix parsing`. Use `Final:` for integration. Launch
-   `relay-worker` with the step's context, changes, edge cases, decisions,
+   the routed worker with the step's context, changes, edge cases, decisions,
    invariants, acceptance criteria and verification. Begin every worker and
    fixer prompt with the complete Write scope, one `Write: path` per line.
    Start each `Write:` at column one, with no bullets or backticks. Check
@@ -79,7 +94,7 @@ raw tool logs.
    the diff to `relay-reviewer`. Launch it with scope, expected behavior,
    decisions, invariants, criteria, check commands and results. Wait for
    the verdict before preparing another review.
-4. On REQUEST CHANGES or a failed check, send `relay-fixer` all numbered
+4. On REQUEST CHANGES or a failed check, send the routed fixer all numbered
    blockers and failed checks together. Keep the step ID, updated Write lines,
    invariants and checks. Preserve each blocker's number, location, scenario,
    evidence and expected vs. actual behavior. Ask for the reported case and

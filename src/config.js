@@ -24,5 +24,10 @@ export function parseConfig(options = {}) {
     const value = role === "fixer" ? roles.fixer ?? roles.worker : roles[role]
     profiles[role] = { model: model(role, value), base: value?.agent?.trim() ?? "build" }
   }
+  if (roles.workerStrong !== undefined) {
+    if (roles.workerStrong?.agent !== undefined) throw new TypeError("roles.workerStrong uses the worker's agent")
+    profiles["worker-strong"] = { ...profiles.worker, model: model("workerStrong", roles.workerStrong) }
+    if (roles.fixer == null) profiles["fixer-strong"] = profiles["worker-strong"]
+  }
   return { profiles, orchestrator: model("orchestrator", roles.orchestrator), maxParallel, maxFixRounds, ignored }
 }

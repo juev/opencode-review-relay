@@ -9,7 +9,9 @@
           // Omit to use Build's model. Any role can specify a supported variant.
           "orchestrator": { "provider": "openai", "model": "gpt-6.1-terra", "variant": "high" },
           "worker": { "provider": "coding", "model": "flash" },
-          // Omit to reuse the worker profile.
+          // Optional model and variant for approved complex steps.
+          // "workerStrong": { "provider": "coding", "model": "astra" },
+          // Omit to inherit the worker model selected for the step.
           "fixer": { "provider": "coding", "model": "flash" },
           "reviewer": { "provider": "reviewing", "model": "sol" }
         },

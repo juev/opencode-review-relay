@@ -30,7 +30,9 @@ await until(async () => {
   return relay?.state.status === "active" && (await client.command.list({ location }, call)).data.some(c => c.name === "rfc")
 }, "plugin startup")
 const agents = (await client.agent.list({ location }, call)).data
-for (const id of ["relay-worker", "relay-reviewer", "relay-fixer"]) {
+const roles = ["relay-worker", "relay-reviewer", "relay-fixer"]
+if (mode === "strong") roles.push("relay-worker-strong", "relay-fixer-strong")
+for (const id of roles) {
   assert.equal(agents.find(a => a.id === id)?.mode, "subagent", id)
 }
 const skills = (await client.skill.list({ location }, call)).data
@@ -149,6 +151,8 @@ for (const answer of mode === "default" ? ["Yes, proceed"] : ["Cancel", "Discuss
     const children = (await session.list({}, call)).data.filter(s => s.parentID === sessionID)
     assert.deepEqual(children.map(c => c.agent).sort(), mode === "default" ? [] : mode === "reload" ? [
       ...Array(6).fill("relay-reviewer"), ...Array(5).fill("relay-worker"),
+    ] : mode === "strong" ? [
+      "relay-fixer-strong", ...Array(4).fill("relay-reviewer"), "relay-worker", "relay-worker-strong",
     ] : [
       "relay-fixer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-reviewer", "relay-worker", "relay-worker",
     ])

@@ -99,6 +99,7 @@ async function fixture(t, options = {}) {
   const storage = new Map()
   const interrupts = []
   const created = []
+  const prompts = []
   const moved = Promise.withResolvers()
   const notified = Promise.withResolvers()
   const emit = (type, data) => {
@@ -111,7 +112,7 @@ async function fixture(t, options = {}) {
       return state(sessionID).info
     },
     async context({ sessionID }) { return state(sessionID).messages },
-    async prompt() {},
+    async prompt(input) { prompts.push(input); await options.prompts?.(input) },
     async wait(input) { await options.wait?.(input) },
     async interrupt(input) {
       interrupts.push(input)
@@ -163,7 +164,7 @@ async function fixture(t, options = {}) {
         async remove(key) { storage.delete(key) },
       },
       options: { maxFixRounds: options.maxFixRounds,
-        roles: { orchestrator: { provider: "test", model: "custom", variant: "high" } } },
+        roles: { orchestrator: { provider: "test", model: "custom", variant: "high" }, ...(options.roles ?? {}) } },
       command: { transform }, skill: { transform: noop }, agent: { transform: noop },
       session: { ...session, hook, async synthetic(input) {
         notifications.push({ ...input, path })
@@ -196,9 +197,9 @@ async function fixture(t, options = {}) {
         await hooks["execute.after"]({ ...call, tool: "question", input: { questions: [{ header: "RFC blocked", question }] } })
       },
       git: (action, input) => hooks.relay_git({ action, ...input }, call),
-      async child(agent, step, file, running = false) {
+      async child(agent, step, file, running = false, prompt) {
         const id = `${agent}-${step}`
-        const input = { agent, description: `${step}: task`, prompt: `Write: ${file}` }
+        const input = { agent, description: `${step}: task`, prompt: prompt ?? `Write: ${file}` }
         const event = { ...call, tool: "subagent", id, input }
         await hooks["execute.before"](event)
         await hooks["execute.after"]({ ...event, result: { output: { sessionID: id } } })
@@ -228,7 +229,8 @@ async function fixture(t, options = {}) {
     emit("session.execution.succeeded", { sessionID: id })
   }
   return { source, target, directory, load, approve, info, emit, model, created, worktree, permission, messages, storage,
-    notifications, interrupts, move: session.move, moved: moved.promise, notified: notified.promise, sessionID, projectID, git }
+    notifications, interrupts, prompts, move: session.move, moved: moved.promise, notified: notified.promise,
+    sessionID, projectID, git }
 }
 
 test("Build can fetch and select the agreed branch on resume before dispatch", async t => {
@@ -315,6 +317,7 @@ test("direct commands preserve pending edits and only one session can resume", a
   f.emit("session.execution.interrupted")
   await setImmediate()
   await f.source.dispose()
+  assert.equal(JSON.parse([...f.storage.values()][0]).version, 1)
   const next = await f.load(f.directory)
   const status = await next.control("status")
   assert.equal(status.resume, false)
@@ -1028,5 +1031,114 @@ for (const reason of ["session.moved", "session.execution.interrupted", "timeout
     assert.equal(f.notifications.length, 1)
     await assert.rejects(target.git("start"), /No approved/)
     assert.throws(() => target.before("subagent", { agent: "general" }), /stopped/)
+  })
+}
+
+const strongRoutingPlan = [
+  "# RFC: Strong routing",
+  "",
+  "## Execution plan",
+  "",
+  "### S1. Produce output",
+  "",
+  "**Worker model:** strong",
+  "",
+  "#### Context",
+  "Write output.",
+].join("\n")
+const escalationRoutingPlan = [
+  "# RFC: Escalation routing",
+  "",
+  "## Execution plan",
+  "",
+  "### S1. Produce output",
+  "",
+  "**Worker model:** allow-escalation",
+  "",
+  "#### Context",
+  "Write output.",
+].join("\n")
+
+test("approval refuses strong metadata without a configured strong profile before Build", async t => {
+  const f = await fixture(t, { roles: { worker: { provider: "test", model: "standard" } } })
+  await f.approve(strongRoutingPlan)
+  const result = await f.notified
+  assert.equal(result.resume, false)
+  assert.match(result.text, /requires roles\.workerStrong/)
+  assert.equal(f.info.agent, "plan")
+})
+
+test("allow-escalation upgrades once, stays strong on retry and /rfc resume, and rejects a repeated reason", async t => {
+  const roles = {
+    worker: { provider: "test", model: "standard" },
+    workerStrong: { provider: "test", model: "strong", variant: "high" },
+  }
+  const f = await fixture(t, { roles })
+  await f.approve(escalationRoutingPlan)
+  await f.notified
+  await f.source.git("start")
+  await f.source.child("relay-worker", "S1", "output")
+  const why = "standard worker needs stronger reasoning"
+  const reason = `Escalation: ${why}`
+  const prompt = `Write: output\n${reason}`
+  await assert.rejects(f.source.child("relay-worker-strong", "S1", "output", false, "Write: output\nEscalation:"),
+    /Escalation/i)
+  await f.source.child("relay-worker-strong", "S1", "output", true, prompt)
+  f.emit("session.execution.failed", { sessionID: "relay-worker-strong-S1" })
+  await setImmediate()
+  await f.source.child("relay-worker-strong", "S1", "output")
+  await assert.rejects(f.source.child("relay-worker-strong", "S1", "output", false, prompt),
+    /escalat|repeat|already|used/i)
+  await assert.rejects(f.source.child("relay-worker", "S1", "output"), /strong/i)
+  await f.source.dispose()
+  assert.equal(JSON.parse([...f.storage.values()][0]).version, 2)
+  const next = await f.load(f.directory)
+  const live = f.notifications.at(-1)
+  assert.equal(live.description, "Relay · Resume RFC")
+  assert.equal(live.resume, true)
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker-strong", "S1", "output", false, prompt),
+    /escalat|repeat|already|used/i)
+  await next.child("relay-worker-strong", "S1", "output")
+  await next.pause("Explicit checkpoint pause")
+  const paused = await next.control("status")
+  assert.match(paused.text, /Paused:/)
+  assert.match(paused.text, /Escalations:/)
+  assert.ok(paused.text.includes(why))
+  const resumed = await next.control("resume")
+  assert.equal(resumed.description, "Relay · Resume RFC")
+  assert.equal(resumed.resume, true)
+  await next.git("start")
+  await assert.rejects(next.child("relay-worker", "S1", "output"), /strong/i)
+  await next.child("relay-worker-strong", "S1", "output")
+  const running = await next.control("status")
+  assert.match(running.text, /Running:/)
+  assert.match(running.text, /Escalations:/)
+  assert.ok(running.text.includes(why))
+  await next.control("cancel")
+})
+
+for (const change of ["different model", "unavailable profile"]) {
+  test(`a checkpoint rejects strong routes with the original profile only (${change})`, async t => {
+    const roles = {
+      worker: { provider: "test", model: "standard" },
+      workerStrong: { provider: "test", model: "strong-a", variant: "high" },
+    }
+    const f = await fixture(t, { roles })
+    await f.approve(strongRoutingPlan)
+    await f.notified
+    await f.source.git("start")
+    await f.source.child("relay-worker-strong", "S1", "output")
+    await f.source.dispose()
+    if (change === "unavailable profile") delete roles.workerStrong
+    else roles.workerStrong = { ...roles.workerStrong, model: "strong-b" }
+    const next = await f.load(f.directory)
+    const stopped = f.notifications.at(-1)
+    assert.equal(stopped.resume, false)
+    assert.match(stopped.text, change === "unavailable profile"
+      ? /requires roles\.workerStrong/
+      : /strong worker profile or fixer inheritance changed/)
+    await assert.rejects(next.git("start"), /No approved/)
+    await next.control("cancel")
   })
 }

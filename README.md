@@ -32,6 +32,18 @@ Each role accepts an optional `variant` supported by its model. Keep the
 variant separate from the model ID. Omit `orchestrator` to use Build's
 model. See the [complete configuration example](opencode.jsonc.example).
 
+Set `roles.workerStrong` to opt in to a second worker model for complex
+steps. Give it a `provider`, `model` and optional `variant`, just like
+`roles.worker`. Plan can mark a step `Worker model: strong` to use it from
+the start, or `Worker model: allow-escalation` to let Build switch the step
+once after an observed implementation or verification blocker. You see the
+choice before approving the RFC. Steps without a marker use the standard worker.
+
+An omitted `roles.fixer` inherits the worker model selected for the step.
+An explicit fixer, the final fixer and all reviewers keep their normal routing.
+Escalations survive `/rfc resume` and share the existing repair limit. See
+[worker model selection](docs/specs/relay-workflow.md#worker-model-selection).
+
 ## Run an RFC
 
 ```text

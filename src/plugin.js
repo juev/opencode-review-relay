@@ -1,7 +1,7 @@
 import { parseConfig } from "./config.js"
 import { beginGit } from "./git.js"
 import { checkoutSlot, claim, continuation, decode, digest, forget, hydrate, lockCheckout, park, restore, sameModel, save } from "./reload.js"
-import { guardWrite, registerRoles, reserve, skills } from "./roles.js"
+import { guardWrite, isWriterRole, registerRoles, reserve, skills, strongProfile, workerRouting } from "./roles.js"
 import { createWorktree, verifyWorktree, worktreeIntent } from "./worktree.js"
 
 export const PLUGIN_ID = "review-relay"
@@ -79,7 +79,7 @@ const callKey = event => JSON.stringify([event.sessionID, event.messageID, event
 function newRun(sessionID) {
   const controller = new AbortController()
   return { sessionID, controller, signal: controller.signal, phase: "starting", failures: {},
-    prompts: new Set(), active: new Set(), attempts: new Map(), owners: new Map() }
+    prompts: new Set(), active: new Set(), attempts: new Map(), owners: new Map(), escalations: {} }
 }
 
 export const definition = {
@@ -199,6 +199,7 @@ export const definition = {
           slot.root, state.git?.ref, `Recorded: ${state.git?.commits.map(c => c.step).join(", ") || "none"}`,
           `Pending: ${state.owners.map(([path]) => path).join(", ") || "none"}`,
           `Repairs: ${JSON.stringify(state.attempts)}`,
+          Object.keys(state.escalations ?? {}).length && `Escalations: ${JSON.stringify(state.escalations)}`,
           !control && !owner && "Use /rfc resume to continue the existing RFC.",
           !control && "To start over, run /rfc cancel and repeat your new request.",
         ].filter(Boolean).join("\n"))
@@ -298,6 +299,7 @@ export const definition = {
       }
       await checkSession(run, "plan")
       const intent = worktreeIntent(plan)
+      run.routing = workerRouting(plan, config.profiles)
       run.signal.throwIfAborted()
       run.phase = "switching"
       await ctx.session.switchAgent({ sessionID, agent: "build" })
@@ -375,6 +377,7 @@ export const definition = {
 
     async function resume(run, plan) {
       const { sessionID } = run
+      checkWorkerProfile(run)
       if (run.tree && !run.saved) await verifyWorktree(ctx, run)
       const build = await checkSession(run, "build")
       run.plan = plan
@@ -406,6 +409,12 @@ export const definition = {
         text: relocated ? "Relay moved to the requested worktree. Call relay_git start here and continue the approved RFC."
           : run.recovering ? continuation(run) : `The user approved this RFC. Orchestrate its implementation now.\n\n${plan}`,
       })
+    }
+
+    function checkWorkerProfile(run) {
+      if (run.routing?.profile && run.routing.profile !== strongProfile(config.profiles)) {
+        throw new Error("The approved strong worker profile or fixer inheritance changed. Restore the configuration to continue.")
+      }
     }
 
     function enableCancel(run) {
@@ -448,6 +457,7 @@ export const definition = {
         }
         await restore(ctx, ticket, run)
         run.recovering = true
+        checkWorkerProfile(run)
         await checkRecovery(run, ticket.updated)
         for (const key of ["maxParallel", "maxFixRounds"]) run.limits[key] = Math.min(run.limits[key], config[key])
         run.phase = "build"
@@ -685,9 +695,18 @@ export const definition = {
       if (input.agent === "plan" && run?.phase === "plan") {
         run.planningModel = input.model
         input.system.push({ type: "text", text: skills["relay-grill-me"].content })
+        const strong = config.profiles["worker-strong"]?.model
+        if (strong) {
+          input.system.push({ type: "text", text: `Strong worker configured: ${strong.providerID}/${strong.id}${strong.variant ? `#${strong.variant}` : ""}.` })
+        }
       } else if (executing) {
         input.system.push({ type: "text", text: `${skills["relay-orchestrator"].content}
 At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFixRounds} repairs per step and separately for Final.` })
+        if (run.routing?.profile) {
+          input.system.push({ type: "text", text: `Approved worker model choices: ${JSON.stringify(run.routing.modes)}.
+Escalated steps: ${Object.keys(run.escalations).join(", ") || "none"}.
+Explicit fixer profile: ${config.profiles["fixer-strong"] ? "no" : "yes"}.` })
+        }
       } else if (input.agent === "relay-reviewer") {
         const info = await ctx.session.get({ sessionID: input.sessionID })
         const review = sessions.get(info.parentID)?.review
@@ -709,7 +728,7 @@ At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFix
         if (run?.phase === "build") {
           let assignment
           try {
-            assignment = reserve(run, event.input, run.limits)
+            assignment = reserve(run, event.input, { profiles: config.profiles, ...run.limits })
           } catch (error) {
             if (error.code === "REPAIR_LIMIT") return fail(run, error.message).then(() => { throw error })
             throw error
@@ -721,12 +740,12 @@ At most ${run.limits.maxParallel} concurrent children. Up to ${run.limits.maxFix
             await fail(run, error.message)
             throw error
           })
-        } else if (event.input.agent?.startsWith("relay-") && event.input.agent.slice(6) in config.profiles) {
+        } else if (isWriterRole(event.input.agent) || event.input.agent === "relay-reviewer") {
           throw new Error("Relay roles require an approved /rfc")
         }
       }
       const job = children.get(event.sessionID)
-      if (!job && ["relay-worker", "relay-fixer"].includes(event.agent) && ["write", "edit", "patch"].includes(event.tool)) {
+      if (!job && isWriterRole(event.agent) && ["write", "edit", "patch"].includes(event.tool)) {
         throw new Error("No active Relay assignment")
       }
       if (job) guardWrite(job, event, directory, job.run.git.root)

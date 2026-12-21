@@ -1,6 +1,6 @@
 {
   "name": "opencode-review-relay",
-  "version": "0.16.2",
+  "version": "0.17.0",
   "description": "Plan an RFC and coordinate native OpenCode subagents for implementation and independent review.",
   "type": "module",
   "license": "MIT",

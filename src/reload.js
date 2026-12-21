@@ -67,7 +67,9 @@ export function lockCheckout(root) {
 
 export function decode(text, root) {
   const { version, body, hash } = JSON.parse(text)
-  if (version !== 1 || typeof body !== "string" || hash !== digest(body)) throw new Error("Invalid Relay checkpoint")
+  if ((version !== 1 && version !== 2) || typeof body !== "string" || hash !== digest(body)) {
+    throw new Error("Invalid Relay checkpoint")
+  }
   const state = JSON.parse(body)
   if (!state.id || !state.plan || state.root !== root || (state.git && state.git.root !== root)) {
     throw new Error("Invalid Relay checkout")
@@ -93,8 +95,10 @@ export async function save(ctx, run, reason) {
     id: run.id ??= randomUUID(), root: slot.root, reason, sessionID, plan, tree, created, previousModel,
     selected, limits, git, intent, retries, request, failures: run.failures, owners: [...run.owners], attempts: [...run.attempts],
     prompts: [...run.prompts], retry: run.review?.step ?? run.retry,
+    routing: run.routing, escalations: run.escalations,
   })
-  const text = JSON.stringify({ version: 1, body, hash: digest(body) })
+  // An older Relay must refuse a routed run rather than resume it on the default model.
+  const text = JSON.stringify({ version: run.routing?.profile ? 2 : 1, body, hash: digest(body) })
   run.writing = Promise.resolve(run.writing).catch(() => {}).then(async () => {
     await ctx.storage.set(slot.key, text)
     return text
@@ -173,7 +177,7 @@ Uncommitted assignments (path, step): ${JSON.stringify([...run.owners])}
 Review to repeat: ${run.retry ?? "none"}. Disregard pre-reload review results for uncommitted work and integration.
 Repair rounds used: ${JSON.stringify([...run.attempts])}. Original request: ${JSON.stringify(run.request)}
 Failed assignments to inspect before retrying: ${JSON.stringify(run.failures)}
-Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
+${Object.keys(run.escalations ?? {}).length ? `Escalations to keep: ${JSON.stringify(run.escalations)}\n` : ""}Inspect partial work before resuming. Repeat the required checks and request a fresh review before commit or finish.
 
 ${run.plan}`
 }

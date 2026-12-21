@@ -28,7 +28,8 @@ for empty fields. One step is enough for a small change.
 2. `Decisions`, `Invariants` and `Acceptance criteria` number their entries
    independently from one: `D1`, `I1` and `AC1`.
 3. `Execution plan` contains `S1`, `S2`, etc. Each step lists `Depends on`,
-   `Decisions`, `Invariants` and `Acceptance` by ID. Its subsections are
+    `Decisions`, `Invariants` and `Acceptance` by ID. An optional `Worker model`
+    field follows `Acceptance`. Its subsections are
    `Context`, `Write scope`, `Changes`, `Edge cases` and `Verification`.
    Include exact repository-relative paths, relevant callers and contracts,
    failure handling and the expected outcome of each check.
@@ -41,8 +42,8 @@ outputs and reads that depend on pending changes require explicit ordering.
 Before each approval request Plan checks the layout, consecutive IDs, valid
 references, dependencies on earlier steps, path conflicts and coverage of each
 criterion by a step or integration check. These are instructions to Plan.
-Relay sends the visible Markdown as written; it does not parse the step list
-or guarantee identical proposals on repeated runs.
+Relay sends the visible Markdown as written. It reads worker model choices
+from step metadata; Plan is responsible for the other step fields.
 
 ## Checkout selection
 
@@ -125,9 +126,10 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    An unconfirmed launch or outstanding background shell prevents recovery.
 2. Relay writes a checkpoint to OpenCode plugin storage. It includes the
    approved Markdown, session and worktree, model selection, limits, repair
-   counts, path owners and pending review ID. After `start` it also records
-   the Git root, common directory, branch, original base, step IDs and SHAs,
-   protected paths and file metadata for pending assignments.
+   counts, path owners, pending review ID and worker model routing. After
+   `start` it also records the Git root, common directory, branch, original
+   base, step IDs and SHAs, protected paths and file metadata for pending
+   assignments.
 3. One replacement at the same location can claim the checkpoint within
    30 seconds in the same process. It consumes the live ticket and checks the record's
    digest, session and selected orchestrator model. The checkout stays
@@ -144,6 +146,37 @@ an old transcript or a stored checkpoint alone cannot authorize execution.
    changes or integration. Pre-reload verdicts and check results cannot
    authorize `commit` or `finish`. A completed step keeps its commit until the
    final squash.
+
+## Worker model selection
+
+`roles.workerStrong` specifies a second model with `provider`, `model` and
+an optional `variant`. It uses the same base agent, instructions and
+permissions as the standard worker. Relay launches fresh native subagents
+with the configured model for the selected role.
+
+Plan may include `**Worker model:** strong` or
+`**Worker model:** allow-escalation` in the visible metadata of a step under
+`## Execution plan`. With no field, the step uses the standard worker.
+`strong` selects the stronger worker from the first assignment.
+`allow-escalation` starts with the standard worker and permits one upgrade
+after a concrete blocker in implementation or verification. Build explains
+the evidence and includes an `Escalation:` line in the first upgraded
+assignment. It keeps existing work and checks. A failed native launch or
+provider failure is handled by the normal retry path.
+
+With an explicit `roles.fixer`, step repairs use that model. Otherwise the
+fixer inherits the selected worker model, so a pending repair can be the
+first upgraded assignment. The integration fixer falls back to the standard
+worker if no fixer is configured. Step and integration reviewers keep their
+configured model.
+
+Relay rejects model choices outside the approved step, launch-time model
+overrides, and a second escalation. It records the reason and keeps the
+choice through retries, reload and `/rfc resume`. Changing the configured
+strong profile or switching between explicit and inherited fixer routing
+pauses recovery until the approved configuration is restored. Escalation
+does not reset limits or expand the approved write scope. Older Relay versions
+cannot resume a checkpoint with an approved strong model choice.
 
 ## Orchestration
 

@@ -2,10 +2,13 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { approvedPlan, attachReviewDiff, decision } from "../src/plugin.js"
 import { parseConfig } from "../src/config.js"
-import { guardWrite, registerRoles, reserve, skills } from "../src/roles.js"
+import { guardWrite, registerRoles, reserve, skills, workerRouting } from "../src/roles.js"
 
-function registeredAgents() {
-  const agents = new Map([["build", { system: "Local rules", permissions: [] }]])
+function registeredAgents(options = {}) {
+  const agents = new Map([
+    ["build", { system: "Local rules", permissions: [] }],
+    ["custom", { system: "Custom rules", permissions: [] }],
+  ])
   registerRoles({
     get: id => agents.get(id),
     update(id, configure) {
@@ -13,7 +16,7 @@ function registeredAgents() {
       configure(agent)
       agents.set(id, agent)
     },
-  }, parseConfig().profiles)
+  }, parseConfig(options).profiles)
   return agents
 }
 
@@ -115,13 +118,16 @@ test("interview and negative answers cannot be overridden by the model", () => {
   assert.equal(approvedPlan(choice, [...messages, ack]), "## Plan\nImplement X")
 })
 
-function fixture() {
-  const run = { git: { available() {}, key: file => file.toLowerCase() }, active: new Set(), attempts: new Map(), owners: new Map() }
-  const config = parseConfig()
-  const launch = (step, file, agent = "relay-worker") => reserve(run, {
-    description: `${step}: edit`, prompt: `Write: ${file}`, agent,
+function fixture({ plan = "", ...options } = {}) {
+  const config = parseConfig(options)
+  const run = {
+    git: { available() {}, key: file => file.toLowerCase() }, active: new Set(), attempts: new Map(), owners: new Map(),
+    routing: workerRouting(plan, config.profiles), escalations: {}, failures: {},
+  }
+  const launch = (step, file, agent = "relay-worker", escalation) => reserve(run, {
+    description: `${step}: edit`, prompt: `Write: ${file}${escalation ? `\n${escalation}` : ""}`, agent,
   }, config)
-  return { run, launch }
+  return { run, launch, config }
 }
 
 test("parallel slots reject overlaps, out-of-scope moves and excess writers", () => {
@@ -188,4 +194,293 @@ test("role variants are optional, provider-defined and inherited by an omitted f
   for (const variant of ["", "  ", null, 1, false]) {
     assert.throws(() => parseConfig({ roles: { worker: { ...model, variant } } }), /roles\.worker\.variant/)
   }
+})
+
+const standardModel = { provider: "test", model: "standard" }
+const strongModel = { provider: "test", model: "strong", variant: "high" }
+const routingRoles = { worker: standardModel, workerStrong: strongModel }
+const routingProfiles = (roles = routingRoles) => parseConfig({ roles }).profiles
+const standardMode = (routing, step) => routing.modes[step] ?? "standard"
+
+test("strong worker roles use the strong model, worker base and only inherit the fixer when omitted", () => {
+  const roles = {
+    worker: { ...standardModel, agent: "custom", variant: "low" },
+    workerStrong: strongModel,
+  }
+  const agents = registeredAgents({ roles })
+  assert.deepEqual(agents.get("relay-worker-strong").model, { providerID: "test", id: "strong", variant: "high" })
+  assert.deepEqual(agents.get("relay-fixer-strong").model, { providerID: "test", id: "strong", variant: "high" })
+  assert.match(agents.get("relay-worker-strong").system, /^Custom rules/)
+  assert.match(agents.get("relay-fixer-strong").system, /^Custom rules/)
+  assert.match(agents.get("relay-fixer-strong").system, /neighboring case/)
+  assert.doesNotMatch(agents.get("relay-worker-strong").system, /neighboring case/)
+
+  const explicit = registeredAgents({ roles: { ...roles, fixer: { provider: "test", model: "fix" } } })
+  assert.ok(explicit.has("relay-worker-strong"))
+  assert.ok(!explicit.has("relay-fixer-strong"))
+  assert.deepEqual(explicit.get("relay-fixer").model, { providerID: "test", id: "fix" })
+})
+
+test("workerStrong validates provider, model and optional variant like other roles", () => {
+  const agents = registeredAgents({ roles: {
+    worker: standardModel,
+    workerStrong: { provider: " test ", model: " strong ", variant: " high " },
+  } })
+  assert.deepEqual(agents.get("relay-worker-strong").model, { providerID: "test", id: "strong", variant: "high" })
+  const plain = registeredAgents({ roles: {
+    worker: standardModel,
+    workerStrong: { provider: "test", model: "strong" },
+  } })
+  assert.deepEqual(plain.get("relay-fixer-strong").model, { providerID: "test", id: "strong" })
+  assert.throws(() => parseConfig({ roles: { workerStrong: { model: "x" } } }), /roles\.workerStrong\.provider/)
+  assert.throws(() => parseConfig({ roles: { workerStrong: { provider: "x" } } }), /roles\.workerStrong\.model/)
+  for (const variant of ["", "  ", null, 1, false]) {
+    assert.throws(() => parseConfig({ roles: { workerStrong: { provider: "test", model: "x", variant } } }),
+      /roles\.workerStrong\.variant/)
+  }
+})
+
+test("worker routing reads dedicated step metadata under the execution plan before subsections", () => {
+  const plan = [
+    "# RFC: Routing",
+    "",
+    "## Summary",
+    "**Worker model:** allow-escalation",
+    "",
+    "## Execution plan",
+    "",
+    "### S1. First",
+    "",
+    "**Worker model:** strong",
+    "**Depends on:** none",
+    "",
+    "#### Context",
+    "**Worker model:** allow-escalation",
+    "",
+    "### S2. Second",
+    "",
+    "**Depends on:** S1",
+    "**Worker model:** allow-escalation",
+    "",
+    "#### Changes",
+    "text",
+    "",
+    "### S3. Default",
+    "",
+    "**Depends on:** S2",
+    "",
+    "## Delivery",
+    "### S4. Outside",
+    "**Worker model:** strong",
+  ].join("\n")
+  const routing = workerRouting(plan, routingProfiles())
+  assert.equal(routing.modes.s1, "strong")
+  assert.equal(routing.modes.s2, "allow-escalation")
+  assert.equal(standardMode(routing, "s3"), "standard")
+  assert.equal(standardMode(routing, "s4"), "standard")
+  assert.equal(typeof routing.profile, "string")
+  assert.ok(routing.profile.length > 0)
+})
+
+test("worker routing ignores quoted, fenced, indented and nested metadata and rejects malformed metadata", () => {
+  const ignored = [
+    "> **Worker model:** strong",
+    "- **Worker model:** strong",
+    "1. **Worker model:** strong",
+    "`**Worker model:** strong`",
+    "    **Worker model:** strong",
+    "<!-- **Worker model:** strong -->",
+  ]
+  for (const line of ignored) {
+    const plan = `# RFC\n\n## Execution plan\n\n### S1. Task\n\n${line}\n\n#### Context\n`
+    assert.equal(standardMode(workerRouting(plan, routingProfiles()), "s1"), "standard", line)
+  }
+  const malformed = [
+    "**Worker model:** strong because",
+    "**Worker model:** allow-escalation please",
+    "**Worker model:** fast",
+    "**Worker model:** STRONG",
+    "**Worker model:** ",
+    "**Worker model:** `strong`",
+    "**Worker model:** \"strong\"",
+  ]
+  for (const line of malformed) {
+    const plan = `# RFC\n\n## Execution plan\n\n### S1. Task\n\n${line}\n\n#### Context\n`
+    assert.throws(() => workerRouting(plan, routingProfiles()), /Worker model/i, line)
+  }
+  for (const fence of ["```", "~~~"]) {
+    const plan = `## Execution plan\n\n### S1. Task\n\n${fence}markdown\n**Worker model:** strong\n${fence}\n\n#### Context\n`
+    assert.equal(standardMode(workerRouting(plan, routingProfiles()), "s1"), "standard", fence)
+  }
+  const nested = [
+    "## Execution plan",
+    "",
+    "### S1. Task",
+    "",
+    "#### Context",
+    "**Worker model:** strong",
+    "",
+    "### Notes",
+    "**Worker model:** allow-escalation",
+  ].join("\n")
+  const routing = workerRouting(nested, routingProfiles())
+  assert.equal(standardMode(routing, "s1"), "standard")
+  assert.equal(standardMode(routing, "notes"), "standard")
+  const duplicate = "## Execution plan\n\n### S1. Task\n\n**Worker model:** strong\n**Worker model:** allow-escalation\n"
+  assert.throws(() => workerRouting(duplicate, routingProfiles()), /duplicate/i)
+  const duplicateStep = "## Execution plan\n\n### S1. One\n\n### S1. Two\n"
+  assert.throws(() => workerRouting(duplicateStep, routingProfiles()), /Duplicate RFC step/i)
+  const hiddenHeadings = [
+    "## Execution plan",
+    "",
+    "> ### S1. Quoted",
+    "> **Worker model:** strong",
+    "",
+    "```markdown",
+    "### S2. Fenced",
+    "**Worker model:** allow-escalation",
+    "```",
+  ].join("\n")
+  const hidden = workerRouting(hiddenHeadings, routingProfiles())
+  assert.equal(standardMode(hidden, "s1"), "standard")
+  assert.equal(standardMode(hidden, "s2"), "standard")
+})
+
+test("worker routing fingerprints the configured strong profile and rejects missing profiles", () => {
+  const standardPlan = "## Execution plan\n\n### S1. Task\n\n#### Context\n"
+  const plan = "## Execution plan\n\n### S1. Task\n\n**Worker model:** strong\n\n#### Context\n"
+  const missing = routingProfiles({ worker: standardModel })
+  assert.equal(workerRouting(standardPlan, missing).profile, undefined)
+  assert.throws(() => workerRouting(plan, missing), /workerStrong/)
+  const base = workerRouting(plan, routingProfiles())
+  assert.equal(typeof base.profile, "string")
+  assert.ok(base.profile.length > 0)
+  assert.equal(workerRouting(plan.replace("S1", "S9"), routingProfiles()).profile, base.profile)
+  for (const roles of [
+    { worker: standardModel, workerStrong: { ...strongModel, provider: "other" } },
+    { worker: standardModel, workerStrong: { ...strongModel, model: "other" } },
+    { worker: standardModel, workerStrong: { ...strongModel, variant: "low" } },
+  ]) {
+    assert.notEqual(workerRouting(plan, routingProfiles(roles)).profile, base.profile)
+  }
+})
+
+test("strong steps require strong worker and fixer routes", () => {
+  const plan = "## Execution plan\n\n### S1. Work\n\n**Worker model:** strong\n\n#### Context\n"
+  const { run, launch } = fixture({ plan, roles: routingRoles })
+  const strong = launch("S1", "a", "relay-worker-strong")
+  assert.equal(strong.agent, "relay-worker-strong")
+  run.active.delete(strong)
+  const fixer = launch("S1", "a", "relay-fixer-strong")
+  assert.equal(fixer.agent, "relay-fixer-strong")
+  run.active.delete(fixer)
+  assert.throws(() => launch("S1", "a", "relay-worker"), /strong|approved model/i)
+  assert.throws(() => launch("S1", "a", "relay-fixer"), /strong|approved model/i)
+
+  const explicit = fixture({ plan, roles: { ...routingRoles, fixer: { provider: "test", model: "custom" } } })
+  const explicitStrong = explicit.launch("S1", "a", "relay-worker-strong")
+  explicit.run.active.delete(explicitStrong)
+  assert.throws(() => explicit.launch("S1", "a", "relay-fixer-strong"), /strong|approved model/i)
+  const explicitFix = explicit.launch("S1", "a", "relay-fixer")
+  assert.equal(explicitFix.agent, "relay-fixer")
+})
+
+test("standard steps and Final never launch strong agents", () => {
+  const standardPlan = "## Execution plan\n\n### S1. Work\n\n### Final. Integrate\n\n#### Context\n"
+  const f = fixture({ plan: standardPlan, roles: routingRoles })
+  for (const step of ["S1", "Final"]) {
+    for (const agent of ["relay-worker-strong", "relay-fixer-strong"]) {
+      assert.throws(() => f.launch(step, "a", agent), /approved model|Final/i, `${step} ${agent}`)
+    }
+  }
+  const final = f.launch("Final", "a", "relay-worker")
+  assert.equal(final.step, "final")
+
+  const finalStrong = "## Execution plan\n\n### S1. Work\n\n**Worker model:** strong\n\n### Final. Integrate\n\n**Worker model:** strong\n"
+  const g = fixture({ plan: finalStrong, roles: routingRoles })
+  const strong = g.launch("S1", "b", "relay-worker-strong")
+  g.run.active.delete(strong)
+  assert.throws(() => g.launch("Final", "a", "relay-worker-strong"), /approved model|Final/i)
+})
+
+test("allow-escalation starts standard and upgrades once with a reason after prior work", () => {
+  const plan = "## Execution plan\n\n### S1. Work\n\n**Worker model:** allow-escalation\n\n#### Context\n"
+  const { run, launch } = fixture({ plan, roles: routingRoles })
+  assert.throws(() => launch("S1", "a", "relay-worker-strong", "Escalation: too early"),
+    /escalat|strong|previous|assignment/i)
+  const first = launch("S1", "a", "relay-worker")
+  assert.equal(first.agent, "relay-worker")
+  run.active.delete(first)
+  assert.throws(() => launch("S1", "a", "relay-worker-strong"), /Escalation/i)
+  assert.throws(() => launch("S1", "a", "relay-worker-strong", "Escalation:"), /Escalation/i)
+  const reason = "Escalation: standard worker needs deeper reasoning"
+  const strong = launch("S1", "a", "relay-worker-strong", reason)
+  assert.equal(strong.agent, "relay-worker-strong")
+  run.active.delete(strong)
+  assert.throws(() => launch("S1", "a", "relay-worker"), /strong|approved model/i)
+  assert.throws(() => launch("S1", "a", "relay-worker-strong", reason), /escalat|repeat|already|used/i)
+  const plain = launch("S1", "a", "relay-worker-strong")
+  assert.equal(plain.agent, "relay-worker-strong")
+})
+
+test("allow-escalation waits for pending native failures and stays strong on retry", () => {
+  const plan = "## Execution plan\n\n### S1. Work\n\n**Worker model:** allow-escalation\n\n#### Context\n"
+  const { run, launch } = fixture({ plan, roles: routingRoles })
+  const first = launch("S1", "a", "relay-worker")
+  run.active.delete(first)
+  run.failures.s1 = { agent: "relay-worker", files: ["a"] }
+  assert.throws(() => launch("S1", "a", "relay-worker-strong", "Escalation: deeper reasoning"),
+    /fail|retry|escalat/i)
+  const retry = launch("S1", "a", "relay-worker")
+  assert.equal(run.failures.s1, undefined)
+  assert.equal(run.attempts.get("s1"), 0)
+  run.active.delete(retry)
+  const strong = launch("S1", "a", "relay-worker-strong", "Escalation: deeper reasoning")
+  run.active.delete(strong)
+  run.failures.s1 = { agent: "relay-worker-strong", files: ["a"] }
+  const strongRetry = launch("S1", "a", "relay-worker-strong")
+  assert.equal(strongRetry.agent, "relay-worker-strong")
+  assert.equal(run.failures.s1, undefined)
+})
+
+test("strong and allow-escalation metadata require a configured strong profile", () => {
+  const missing = routingProfiles({ worker: standardModel })
+  for (const mode of ["strong", "allow-escalation"]) {
+    const plan = `## Execution plan\n\n### S1. Work\n\n**Worker model:** ${mode}\n\n#### Context\n`
+    assert.throws(() => workerRouting(plan, missing), /requires roles\.workerStrong/, mode)
+  }
+})
+
+test("dispatch rejects strong assignments when the strong profile is absent", () => {
+  const config = parseConfig({ roles: { worker: standardModel } })
+  const run = {
+    git: { available() {}, key: file => file.toLowerCase() }, active: new Set(), attempts: new Map(), owners: new Map(),
+    routing: { modes: { s1: "strong" }, profile: "approved" }, escalations: {}, failures: {},
+  }
+  for (const agent of ["relay-worker-strong", "relay-fixer-strong"]) {
+    assert.throws(() => reserve(run, { description: "S1: edit", prompt: "Write: a", agent }, config),
+      /workerStrong|strong profile|strong worker/i, agent)
+  }
+})
+
+test("routed assignments keep parallel slots and repair limits unchanged", () => {
+  const plan = [
+    "## Execution plan",
+    "",
+    "### S1. Strong",
+    "**Worker model:** strong",
+    "",
+    "### S2. Escalate",
+    "**Worker model:** allow-escalation",
+  ].join("\n")
+  const { run, launch } = fixture({ plan, roles: routingRoles, maxParallel: 1, maxFixRounds: 1 })
+  const strong = launch("S1", "a", "relay-worker-strong")
+  assert.throws(() => launch("S2", "b", "relay-worker"), /slot/)
+  run.active.delete(strong)
+  const standard = launch("S2", "b", "relay-worker")
+  run.active.delete(standard)
+  const escalated = launch("S2", "b", "relay-worker-strong", "Escalation: stronger model")
+  run.active.delete(escalated)
+  assert.equal(run.attempts.get("s2"), 1)
+  assert.throws(() => launch("S2", "b", "relay-fixer-strong"), /limit/)
 })

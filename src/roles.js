@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { relative, resolve } from "node:path"
+import { Parser } from "commonmark"
 import { filePath } from "./git.js"
 
 export const skills = {}
@@ -30,9 +31,13 @@ the reported scenario and a neighboring case that could fail for the same reason
 Report the evidence per item. Leave non-blocking observations alone. If a fix
 needs a different design or wider scope, report the unresolved blocker and why.`
 
+const writers = new Set(["relay-worker", "relay-fixer", "relay-worker-strong", "relay-fixer-strong"])
+export const isWriterRole = agent => writers.has(agent)
+
 export function registerRoles(editor, profiles) {
-  for (const [role, profile] of Object.entries(profiles)) {
-    const id = `relay-${role}`
+  for (const [name, profile] of Object.entries(profiles)) {
+    const id = `relay-${name}`
+    const role = name.replace(/-strong$/, "")
     const base = editor.get(profile.base)
     if (!base || editor.get(id)) throw new Error(`Cannot register ${id} from ${profile.base}`)
     const reviewer = role === "reviewer"
@@ -41,7 +46,7 @@ export function registerRoles(editor, profiles) {
     editor.update(id, agent => {
       agent.mode = "subagent"
       agent.hidden = false
-      agent.description = descriptions[role]
+      agent.description = descriptions[role] + (name !== role ? " Use only for an approved strong assignment." : "")
       agent.model = profile.model ?? base.model
       const instructions = reviewer ? skills["relay-code-review"].content : role === "fixer" ? fixer : writer
       agent.system = [base.system, descriptions[role], instructions]
@@ -51,9 +56,73 @@ export function registerRoles(editor, profiles) {
   }
 }
 
+// Only literal metadata in the visible step block can authorize a stronger model.
+export function workerRouting(plan, profiles) {
+  const lines = plan.split(/\r\n?|\n/)
+  const modes = {}
+  const steps = new Set()
+  let inPlan = false
+  let step
+  for (let node = new Parser().parse(plan).firstChild; node; node = node.next) {
+    if (node.type === "heading") {
+      const line = lines[node.sourcepos[0][0] - 1]
+      if (node.level <= 2) inPlan = /^## Execution plan\s*$/.test(line)
+      step = inPlan && node.level === 3 ? /^### (S[1-9]\d*)\. /.exec(line)?.[1].toLowerCase() : undefined
+      if (step) {
+        if (steps.has(step)) throw new Error(`Duplicate RFC step: ${step.toUpperCase()}`)
+        steps.add(step)
+      }
+    }
+    if (step && node.type === "paragraph") {
+      for (let field = node.firstChild; field; field = field.next) {
+        if (field.type !== "strong" || field.firstChild?.type !== "text" ||
+            field.firstChild.literal !== "Worker model:" || field.firstChild.next ||
+            (field.prev && !["softbreak", "linebreak"].includes(field.prev.type))) continue
+        const value = field.next
+        const mode = value?.type === "text" && /^ (strong|allow-escalation)[ \t]*$/.exec(value.literal)?.[1]
+        const extra = value?.next && !["softbreak", "linebreak"].includes(value.next.type)
+        if (!mode || extra || modes[step]) throw new Error(`${step.toUpperCase()}: invalid or duplicate Worker model`)
+        modes[step] = mode
+      }
+    }
+  }
+  if (!Object.keys(modes).length) return { modes }
+  return { modes, profile: strongProfile(profiles) }
+}
+
+export function strongProfile(profiles) {
+  const worker = profiles["worker-strong"]
+  if (!worker) throw new Error("The approved RFC requires roles.workerStrong")
+  return JSON.stringify([worker, Boolean(profiles["fixer-strong"])])
+}
+
+function checkWriterModel(run, input, step, config, role) {
+  const mode = run.routing?.modes[step]
+  const upgraded = Boolean(run.escalations?.[step])
+  const strong = input.agent === `${role}-strong`
+  const hasStrongRole = role === "relay-worker" || Boolean(config.profiles["fixer-strong"])
+  if (strong && !config.profiles["worker-strong"]) throw new Error("Strong assignments require roles.workerStrong")
+  const reasons = strong ? [...input.prompt.matchAll(/^Escalation:[ \t]*(.*)$/gm)] : []
+  if (reasons.length) {
+    const reason = reasons[0][1].trim()
+    if (reasons.length !== 1 || !reason || upgraded || mode !== "allow-escalation" ||
+        !hasStrongRole || ![...run.owners.values()].includes(step) || run.failures?.[step]) {
+      throw new Error(`${step.toUpperCase()}: escalation is not available for this assignment`)
+    }
+    return reason
+  }
+  const expectedStrong = hasStrongRole && (mode === "strong" || upgraded)
+  if (strong && !expectedStrong && mode === "allow-escalation" && hasStrongRole) {
+    throw new Error(`${step.toUpperCase()}: include an Escalation: reason to upgrade from ${role}`)
+  }
+  if (strong !== expectedStrong) {
+    throw new Error(`${step.toUpperCase()}: use ${role}${expectedStrong ? "-strong" : ""} for the approved model`)
+  }
+}
+
 export function reserve(run, input, config) {
   if (!run.git || run.busy) throw new Error("Wait for relay_git start to complete")
-  if (input.sessionID || input.model || !["relay-worker", "relay-fixer", "relay-reviewer"].includes(input.agent)) {
+  if (input.sessionID || input.model || (!isWriterRole(input.agent) && input.agent !== "relay-reviewer")) {
     throw new Error("Use a fresh Relay subagent without overriding its model")
   }
   const step = /^(S[1-9]\d*|Final):/i.exec(input.description)?.[1].toLowerCase()
@@ -67,6 +136,8 @@ export function reserve(run, input, config) {
   }
   const files = new Set()
   if (!reviewer) {
+    const role = input.agent.replace(/-strong$/, "")
+    const escalation = checkWriterModel(run, input, step, config, role)
     for (const match of input.prompt.matchAll(/^Write: (.+)$/gm)) {
       const file = filePath(match[1].trim())
       files.add(file)
@@ -90,12 +161,13 @@ export function reserve(run, input, config) {
         failed.files.every(file => files.has(file))) {
       // An interrupted assignment hasn't completed a repair round.
       delete run.failures[step]
-    } else if (fixes !== undefined || input.agent === "relay-fixer") {
+    } else if (fixes !== undefined || role === "relay-fixer") {
       if ((fixes ?? 0) >= config.maxFixRounds) {
         throw Object.assign(new Error(`Repair limit reached for ${step}. Inspect the remaining issues.`), { code: "REPAIR_LIMIT" })
       }
       run.attempts.set(step, (fixes ?? 0) + 1)
     } else run.attempts.set(step, 0)
+    if (escalation) run.escalations[step] = escalation
     for (const file of files) run.owners.set(file, step)
     run.review = undefined
   }
