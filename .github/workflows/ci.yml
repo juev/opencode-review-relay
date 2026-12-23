@@ -34,4 +34,5 @@ jobs:
           RELAY_PACKAGE: ${{ runner.temp }}/package-test/node_modules/opencode-review-relay
         run: |
           npm install --prefix "$OPENCODE_RUNTIME" @opencode/cli@2.5.1 @opencode/client@2.5.1
+          python3 integration/test-probe-runtime.py
           python3 integration/verify-oc.py

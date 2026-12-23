@@ -64,27 +64,39 @@ def fixture(path, httpd, roles, plugin=None):
 
 @contextlib.contextmanager
 def opencode(root, env):
-    import socket, time, urllib.request
+    import base64, socket, time, urllib.error, urllib.request
     with socket.socket() as probe:
         probe.bind(('127.0.0.1',0))
         port = probe.getsockname()[1]
     url = f'http://127.0.0.1:{port}'
     env['OPENCODE_PASSWORD'] = __import__('secrets').token_urlsafe(24)
+    auth = base64.b64encode(f"opencode:{env['OPENCODE_PASSWORD']}".encode()).decode()
+    # The web UI can answer before OpenCode has installed its API routes.
+    ready = urllib.request.Request(url + '/api/info', headers={'Authorization': 'Basic ' + auth})
     with (root.parent/'opencode.log').open('w+') as log, subprocess.Popen(
         [CLI,'serve','--port',str(port),'--hostname','127.0.0.1'], cwd=root, env=env,
         stdout=log, stderr=log,
     ) as proc:
         try:
-            for _ in range(100):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     log.seek(0)
                     raise RuntimeError(log.read())
                 try:
-                    urllib.request.urlopen(url, timeout=.2).close()
+                    urllib.request.urlopen(ready, timeout=.2).close()
                     break
+                except urllib.error.HTTPError as error:
+                    error.close()
+                    if error.code != 503:
+                        log.seek(0)
+                        raise RuntimeError(f'OpenCode readiness failed: HTTP {error.code}\n{log.read()[-4000:]}') from error
                 except OSError:
-                    time.sleep(.05)
-            else: raise RuntimeError('OpenCode serving startup timed out')
+                    pass
+                time.sleep(.05)
+            else:
+                log.seek(0)
+                raise RuntimeError(f'OpenCode API readiness timed out\n{log.read()[-4000:]}')
             yield url
         finally:
             proc.terminate()
